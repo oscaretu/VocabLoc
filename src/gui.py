@@ -1,0 +1,857 @@
+"""Interfaz gráfica de VocabLoc con tkinter.
+
+Ventana persistente con barra de entrada para buscar palabras.
+Muestra definición (inglés y español) con preview Markdown, contexto,
+enlaces externos y permite guardar.
+Monitoriza el portapapeles para detectar nuevas palabras.
+
+tkinter es la librería gráfica incluida con Python. No necesita instalación
+adicional. Permite crear ventanas, botones, campos de texto, etc.
+
+Conceptos clave de tkinter:
+- Widget: cada elemento visual (botón, campo de texto, etiqueta...).
+- Grid: sistema de filas/columnas para posicionar widgets (como una tabla).
+- Mainloop: bucle infinito que mantiene la ventana abierta y escucha
+  eventos (clics, teclas, etc.) hasta que el usuario la cierra.
+"""
+
+import re
+import tkinter as tk               # 'tk' es el alias estándar para tkinter.
+from tkinter import font as tkfont  # Sub-módulo para gestionar fuentes tipográficas.
+from tkinter import messagebox      # Sub-módulo para diálogos emergentes (confirmar, avisar, etc.).
+# Callable[[str, str], None] significa "una función que recibe dos strings y
+# no devuelve nada". Se usa para definir el tipo de los callbacks (funciones
+# que se llaman cuando ocurre un evento, como pulsar un botón).
+from typing import Callable, Optional
+
+from src.config import WINDOW_HEIGHT, WINDOW_TOPMOST, WINDOW_WIDTH
+
+# Cada cuántos milisegundos se comprueba si el portapapeles ha cambiado.
+# 800ms = 0.8 segundos. Un valor más bajo detecta antes pero consume más CPU.
+_CLIPBOARD_POLL_MS: int = 800
+
+
+# ============================================================================
+# FUNCIONES AUXILIARES PARA RENDERIZAR MARKDOWN
+# ============================================================================
+
+def _render_markdown(text_widget: tk.Text, raw: str) -> None:
+    """Renderiza Markdown básico en un widget Text usando tags.
+
+    Convierte texto Markdown (el formato con ** para negrita, * para cursiva,
+    # para títulos, etc.) en texto con formato visual dentro de un widget
+    de tkinter. Cada estilo se aplica mediante "tags" (etiquetas internas
+    de tkinter que asocian estilos a trozos de texto).
+
+    Soporta: **bold**, *italic*, `code`, # headers, - listas, > blockquote.
+
+    Args:
+        text_widget: Widget Text de destino (se limpia antes de insertar).
+        raw: Texto Markdown sin procesar.
+    """
+    # Borrar todo el contenido previo del widget.
+    # "1.0" = línea 1, carácter 0 (el inicio). tk.END = el final del texto.
+    text_widget.delete("1.0", tk.END)
+
+    lines = raw.split("\n")
+    # enumerate() devuelve pares (índice, elemento): (0, "primera línea"), (1, "segunda"), ...
+    for i, line in enumerate(lines):
+        # Añadir salto de línea entre líneas (excepto antes de la primera).
+        if i > 0:
+            text_widget.insert(tk.END, "\n")
+
+        # Detectar encabezados: líneas que empiezan con # (h1), ## (h2), ### (h3).
+        header_match = re.match(r"^(#{1,3})\s+(.+)$", line)
+        if header_match:
+            level = len(header_match.group(1))  # Número de # = nivel del título.
+            tag = f"h{level}"                   # "h1", "h2" o "h3".
+            text_widget.insert(tk.END, header_match.group(2), tag)
+            continue  # 'continue' salta al siguiente ciclo del for (siguiente línea).
+
+        # Detectar citas: líneas que empiezan con "> ".
+        if line.startswith("> "):
+            text_widget.insert(tk.END, line[2:], "blockquote")
+            continue
+
+        # Detectar listas: líneas que empiezan con "- " o "* ".
+        list_match = re.match(r"^(\s*)[-*]\s+(.+)$", line)
+        if list_match:
+            indent = "  " if list_match.group(1) else ""
+            # \u2022 es el carácter Unicode del punto de viñeta (bullet): "•"
+            text_widget.insert(tk.END, f"{indent}\u2022 ", "list_bullet")
+            _insert_inline(text_widget, list_match.group(2))
+            continue
+
+        # Línea normal: aplicar solo formato inline (negrita, cursiva, código).
+        _insert_inline(text_widget, line)
+
+
+def _insert_inline(text_widget: tk.Text, text: str) -> None:
+    """Inserta texto con formato inline (bold, italic, code) en el widget.
+
+    Busca patrones de Markdown dentro de una línea y los inserta con el
+    tag (estilo visual) correspondiente. El texto que no coincide con
+    ningún patrón se inserta como texto normal sin formato.
+
+    Args:
+        text_widget: Widget Text destino.
+        text: Texto con posible formato inline Markdown.
+    """
+    # re.compile() compila un patrón regex (expresión regular) para reutilizarlo.
+    # El '|' separa alternativas: busca código, O negrita, O cursiva.
+    # El orden importa: primero los más específicos (**bold**) antes que (*italic*).
+    pattern = re.compile(
+        r"(`[^`]+`)"           # `code`     -- texto entre backticks
+        r"|(\*\*[^*]+\*\*)"   # **bold**   -- texto entre doble asterisco
+        r"|(__[^_]+__)"        # __bold__   -- texto entre doble guion bajo
+        r"|(\*[^*]+\*)"       # *italic*   -- texto entre un solo asterisco
+        r"|(_[^_]+_)"         # _italic_   -- texto entre un solo guion bajo
+    )
+
+    last_end = 0  # Posición donde terminó la última coincidencia.
+    # finditer() encuentra todas las coincidencias del patrón en el texto.
+    for match in pattern.finditer(text):
+        # Insertar el texto normal que hay ANTES de esta coincidencia.
+        if match.start() > last_end:
+            text_widget.insert(tk.END, text[last_end:match.start()])
+
+        matched = match.group()
+        # Según el tipo de formato, insertar con el tag correspondiente.
+        # matched[1:-1] quita el primer y último carácter (los delimitadores).
+        # matched[2:-2] quita los dos primeros y dos últimos.
+        if matched.startswith("`"):
+            text_widget.insert(tk.END, matched[1:-1], "code")
+        elif matched.startswith("**") or matched.startswith("__"):
+            text_widget.insert(tk.END, matched[2:-2], "bold")
+        elif matched.startswith("*") or matched.startswith("_"):
+            text_widget.insert(tk.END, matched[1:-1], "italic")
+
+        last_end = match.end()
+
+    # Insertar el texto normal restante después de la última coincidencia.
+    if last_end < len(text):
+        text_widget.insert(tk.END, text[last_end:])
+
+
+class VocabLocWindow:
+    """Ventana principal de VocabLoc.
+
+    Esta clase crea y gestiona toda la interfaz gráfica. Usa un patrón
+    de "callbacks": en vez de ejecutar directamente la lógica de búsqueda
+    o guardado, llama a funciones externas que le pasan al crearla.
+    Esto separa la interfaz de la lógica de negocio.
+
+    Args:
+        on_lookup: Función que se llama al buscar una palabra. Recibe (word,).
+        on_save: Función que se llama al pulsar Guardar. Recibe (word, definition, definition_es, context).
+        on_delete: Función que se llama al pulsar Eliminar. Recibe (word,).
+        on_search_en: Función que se llama al pulsar buscar definición EN. Recibe (word,) y devuelve str.
+        on_search_es: Función que se llama al pulsar buscar definición ES. Recibe (word, definition_en) y devuelve str.
+        on_open_link: Función que se llama al pulsar un enlace externo. Recibe (name, url).
+    """
+
+    def __init__(
+        self,
+        on_lookup: Optional[Callable[[str], None]] = None,
+        on_save: Optional[Callable[[str, str, str, str], None]] = None,
+        on_delete: Optional[Callable[[str], None]] = None,
+        on_search_en: Optional[Callable[[str], str]] = None,
+        on_search_es: Optional[Callable[[str, str], str]] = None,
+        on_open_link: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        # Guardar los callbacks como atributos para usarlos luego.
+        self._on_lookup = on_lookup
+        self._on_save = on_save
+        self._on_delete = on_delete
+        self._on_search_en = on_search_en
+        self._on_search_es = on_search_es
+        self._on_open_link = on_open_link
+        # Para detectar cambios en el portapapeles, guardamos el último valor.
+        self._last_clipboard: str = ""
+        # Control del modo preview (ver definición con formato Markdown).
+        self._preview_mode: bool = False
+        self._raw_definition: str = ""  # Texto "crudo" antes de renderizar Markdown.
+        # Bandera para ignorar eventos <<Modified>> durante actualizaciones
+        # programáticas (ej: display_result rellenando los campos).
+        self._updating_display: bool = False
+
+        # --- Crear la ventana principal ---
+        # tk.Tk() crea la ventana raíz de la aplicación.
+        self._root = tk.Tk()
+        self._root.title("VocabLoc")
+        # geometry() establece el tamaño inicial: "450x500" = 450px ancho x 500px alto.
+        self._root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
+        # Tamaño mínimo para que no se pueda encoger demasiado.
+        self._root.minsize(350, 300)
+        # topmost=True: la ventana siempre queda por encima de las demás.
+        self._root.attributes("-topmost", WINDOW_TOPMOST)
+        # Fondo oscuro para toda la ventana (color en hexadecimal).
+        self._root.configure(bg="#2b2b2b")
+
+        # bind() asocia un evento a una acción. Aquí: al pulsar Escape, cerrar.
+        # 'lambda e:' es una función anónima que recibe el evento 'e' (que ignoramos).
+        self._root.bind("<Escape>", lambda e: self._root.destroy())
+
+        # Construir todos los widgets (botones, campos de texto, etc.).
+        self._build_ui()
+        # Diccionario que almacena los enlaces externos {nombre: url}.
+        self._links: dict[str, str] = {}
+        # Iniciar la monitorización del portapapeles.
+        self._poll_clipboard()
+
+    def _build_ui(self) -> None:
+        """Construye todos los widgets de la interfaz con grid layout.
+
+        Grid layout organiza los widgets en una tabla de filas y columnas.
+        Cada widget se coloca con .grid(row=N, column=0).
+        La variable 'row' se incrementa para ir colocando widgets uno debajo de otro.
+
+        Estructura visual de la ventana (de arriba a abajo):
+          Fila 0:  [Campo de texto para escribir la palabra] [Botón Lookup]
+          Fila 1:  ────────── línea separadora ──────────
+          Fila 2:  palabra (azul)    fonética (gris)    estado (gris)
+          Fila 3:  "Definition:"                        [Preview]
+          Fila 4:  [Área de texto con la definición en inglés]  <- esta crece
+          Fila 5:  "Definición (ES):"
+          Fila 6:  [Área de texto con la definición en español]
+          Fila 7:  "Context:"
+          Fila 8:  [Área de texto para frase de contexto]
+          Fila 9:  Linguee   Cambridge   Merriam-Webster  (enlaces)
+          Fila 10: Mensaje de feedback ("Saved!", etc.)
+          Fila 11: [Save]  [Close]
+        """
+        # --- Colores del tema oscuro (dark theme) ---
+        # Los colores se definen en formato hexadecimal: #RRGGBB
+        # donde RR=rojo, GG=verde, BB=azul (00=mínimo, FF=máximo).
+        style_fg = "#e0e0e0"   # Gris claro para el texto (foreground).
+        style_bg = "#2b2b2b"   # Gris muy oscuro para el fondo (background).
+        entry_bg = "#3c3f41"   # Gris medio para campos de texto editables.
+        accent = "#4a9eff"     # Azul para botones y elementos destacados.
+
+        # --- Fuentes tipográficas ---
+        title_font = tkfont.Font(family="Helvetica", size=14, weight="bold")
+        label_font = tkfont.Font(family="Helvetica", size=10)
+        small_font = tkfont.Font(family="Helvetica", size=9)
+
+        # Guardar fuentes y colores como atributos de la instancia (self._xxx)
+        # para poder usarlos en otros métodos de la clase.
+        self._label_font = label_font
+        self._small_font = small_font
+        self._accent = accent
+        self._style_fg = style_fg
+        self._style_bg = style_bg
+        self._entry_bg = entry_bg
+
+        # --- Frame principal que contiene todo ---
+        # Un Frame es un contenedor invisible que agrupa widgets.
+        # pack(fill=BOTH, expand=True) hace que ocupe todo el espacio disponible.
+        # padx/pady añaden márgenes internos en píxeles.
+        main = tk.Frame(self._root, bg=style_bg, padx=15, pady=10)
+        main.pack(fill=tk.BOTH, expand=True)
+        # columnconfigure(0, weight=1): la columna 0 se expande al redimensionar.
+        main.columnconfigure(0, weight=1)
+        # rowconfigure(4, weight=1): solo la fila 4 (definición EN) crece al
+        # hacer la ventana más grande. Las demás filas mantienen su tamaño fijo.
+        main.rowconfigure(4, weight=1)
+
+        # Contador de filas: se incrementa tras colocar cada widget.
+        row = 0
+
+        # --- Fila 0: Barra de entrada (campo de texto + botón Lookup) ---
+        input_frame = tk.Frame(main, bg=style_bg)
+        # sticky="ew" = expandir en dirección East-West (horizontal).
+        input_frame.grid(row=row, column=0, sticky="ew", pady=(0, 10))
+        input_frame.columnconfigure(0, weight=1)
+
+        # tk.Entry: campo de texto de una sola línea para escribir la palabra.
+        self._entry = tk.Entry(
+            input_frame, font=title_font, fg=style_fg, bg=entry_bg,
+            insertbackground=style_fg,  # Color del cursor de texto.
+            relief=tk.FLAT,             # Sin borde 3D (aspecto plano/moderno).
+        )
+        self._entry.grid(row=0, column=0, sticky="ew", ipady=4)
+        # bind("<Return>", ...): al pulsar Enter, ejecutar búsqueda.
+        self._entry.bind("<Return>", lambda e: self._trigger_lookup())
+        # focus_set(): que el cursor empiece en este campo al abrir la ventana.
+        self._entry.focus_set()
+
+        # Botón "Lookup" junto al campo de texto.
+        # command=self._trigger_lookup: función a ejecutar al hacer clic.
+        tk.Button(
+            input_frame, text="Lookup", font=label_font, fg="white", bg=accent,
+            activebackground="#3a8eef", relief=tk.FLAT, padx=12, pady=3,
+            command=self._trigger_lookup,
+        ).grid(row=0, column=1, padx=(8, 0))
+
+        # Checkbox para pausar la monitorización del portapapeles.
+        # BooleanVar es una variable especial de tkinter que se puede vincular
+        # a un Checkbutton: cuando el usuario marca/desmarca, el valor cambia
+        # automáticamente entre True y False.
+        self._clipboard_paused = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            input_frame, text="Pause clipboard", font=small_font,
+            variable=self._clipboard_paused,
+            fg=style_fg, bg=style_bg, selectcolor=entry_bg,
+            activebackground=style_bg, activeforeground=style_fg,
+        ).grid(row=0, column=2, padx=(8, 0))
+
+        row += 1
+
+        # --- Fila 1: Línea separadora horizontal ---
+        # Un Frame de 1px de alto con color gris oscuro simula una línea.
+        tk.Frame(main, bg="#444444", height=1).grid(
+            row=row, column=0, sticky="ew", pady=(0, 8)
+        )
+
+        row += 1
+
+        # --- Fila 2: Palabra + Fonética + Estado ---
+        # Un Frame horizontal para colocar tres etiquetas en una misma fila.
+        word_frame = tk.Frame(main, bg=style_bg)
+        word_frame.grid(row=row, column=0, sticky="ew", pady=(0, 5))
+
+        # La palabra buscada (en azul, negrita, alineada a la izquierda).
+        self._word_label = tk.Label(
+            word_frame, text="", font=title_font, fg=accent, bg=style_bg, anchor="w"
+        )
+        # pack(side=LEFT) coloca el widget a la izquierda dentro del frame.
+        self._word_label.pack(side=tk.LEFT)
+
+        # Fonética (ej: "/həˈloʊ/") en gris claro.
+        self._phonetic_label = tk.Label(
+            word_frame, text="", font=small_font, fg="#888888", bg=style_bg, anchor="w"
+        )
+        self._phonetic_label.pack(side=tk.LEFT, padx=(10, 0))
+
+        # Estado (ej: "Reviewed 3 times") alineado a la derecha.
+        self._status_label = tk.Label(
+            word_frame, text="", font=small_font, fg="#888888", bg=style_bg, anchor="e"
+        )
+        self._status_label.pack(side=tk.RIGHT)
+
+        row += 1
+
+        # --- Fila 3: Cabecera "Definition:" + botón Preview ---
+        def_header = tk.Frame(main, bg=style_bg)
+        def_header.grid(row=row, column=0, sticky="ew", pady=(5, 2))
+
+        tk.Label(
+            def_header, text="Definition:", font=label_font, fg=style_fg,
+            bg=style_bg, anchor="w",
+        ).pack(side=tk.LEFT)
+
+        # Botón "Preview" para alternar entre edición y vista renderizada.
+        # cursor="hand2" muestra la manita al pasar el ratón (indica que es clicable).
+        self._preview_btn = tk.Label(
+            def_header, text="Preview", font=small_font, fg="#888888",
+            bg=style_bg, cursor="hand2",
+        )
+        self._preview_btn.pack(side=tk.RIGHT)
+        # "<Button-1>" = clic izquierdo del ratón.
+        self._preview_btn.bind("<Button-1>", lambda e: self._toggle_preview())
+
+        row += 1
+
+        # --- Fila 4: Definición en inglés (área de texto expandible) + botón buscar ---
+        # Un Frame horizontal para colocar el campo de texto y el botón lado a lado.
+        def_en_frame = tk.Frame(main, bg=style_bg)
+        def_en_frame.grid(row=row, column=0, sticky="nsew")
+        def_en_frame.columnconfigure(0, weight=1)  # El texto ocupa todo el ancho.
+        def_en_frame.rowconfigure(0, weight=1)      # El texto crece verticalmente.
+
+        # tk.Text: campo de texto multilínea (a diferencia de Entry que es una línea).
+        # wrap=WORD: corta las líneas en los espacios entre palabras (no a mitad de palabra).
+        self._definition_text = tk.Text(
+            def_en_frame, font=label_font, fg=style_fg, bg=entry_bg,
+            insertbackground=style_fg, wrap=tk.WORD, relief=tk.FLAT, padx=5, pady=5,
+        )
+        self._definition_text.grid(row=0, column=0, sticky="nsew")
+        # Configurar los estilos visuales para Markdown (negrita, cursiva, etc.).
+        self._setup_markdown_tags()
+        # <<Modified>>: evento virtual que tkinter lanza cuando el contenido
+        # del Text cambia (tanto por teclado como programáticamente).
+        self._definition_text.bind("<<Modified>>", self._on_text_modified)
+
+        # Botón para buscar/rebuscar la definición en inglés en las APIs.
+        tk.Button(
+            def_en_frame, text="\U0001f50d", font=small_font,
+            fg=style_fg, bg="#3c3f41", activebackground="#555555",
+            relief=tk.FLAT, padx=4, pady=2, cursor="hand2",
+            command=self._search_definition_en,
+        ).grid(row=0, column=1, sticky="n", padx=(4, 0), pady=(0, 0))
+
+        row += 1
+
+        # --- Fila 5: Cabecera "Definición (ES):" ---
+        tk.Label(
+            main, text="Definición (ES):", font=label_font, fg=style_fg,
+            bg=style_bg, anchor="w",
+        ).grid(row=row, column=0, sticky="ew", pady=(8, 2))
+
+        row += 1
+
+        # --- Fila 6: Definición en español (altura fija: 3 líneas) + botón buscar ---
+        def_es_frame = tk.Frame(main, bg=style_bg)
+        def_es_frame.grid(row=row, column=0, sticky="ew")
+        def_es_frame.columnconfigure(0, weight=1)
+
+        # height=3 fija la altura a 3 líneas de texto (no se expande al redimensionar).
+        self._definition_es_text = tk.Text(
+            def_es_frame, height=3, font=label_font, fg=style_fg, bg=entry_bg,
+            insertbackground=style_fg, wrap=tk.WORD, relief=tk.FLAT, padx=5, pady=5,
+        )
+        self._definition_es_text.grid(row=0, column=0, sticky="ew")
+        self._definition_es_text.bind("<<Modified>>", self._on_text_modified)
+
+        # Botón para buscar/rebuscar la definición en español.
+        tk.Button(
+            def_es_frame, text="\U0001f50d", font=small_font,
+            fg=style_fg, bg="#3c3f41", activebackground="#555555",
+            relief=tk.FLAT, padx=4, pady=2, cursor="hand2",
+            command=self._search_definition_es,
+        ).grid(row=0, column=1, sticky="n", padx=(4, 0), pady=(0, 0))
+
+        row += 1
+
+        # --- Fila 7: Cabecera "Context:" ---
+        tk.Label(
+            main, text="Context:", font=label_font, fg=style_fg,
+            bg=style_bg, anchor="w",
+        ).grid(row=row, column=0, sticky="ew", pady=(8, 2))
+
+        row += 1
+
+        # --- Fila 8: Frase de contexto (altura fija: 2 líneas) ---
+        self._context_text = tk.Text(
+            main, height=2, font=label_font, fg=style_fg, bg=entry_bg,
+            insertbackground=style_fg, wrap=tk.WORD, relief=tk.FLAT, padx=5, pady=5,
+        )
+        self._context_text.grid(row=row, column=0, sticky="ew")
+        self._context_text.bind("<<Modified>>", self._on_text_modified)
+
+        row += 1
+
+        # --- Fila 9: Contenedor para los enlaces externos ---
+        # Los enlaces (Linguee, Cambridge, etc.) se crean dinámicamente
+        # en display_result() cada vez que se busca una palabra.
+        self._links_frame = tk.Frame(main, bg=style_bg)
+        self._links_frame.grid(row=row, column=0, sticky="ew", pady=(8, 3))
+
+        row += 1
+
+        # --- Fila 10: Mensaje de feedback ---
+        # Muestra mensajes temporales como "Saved!", "Already exists.", etc.
+        self._feedback_label = tk.Label(
+            main, text="Type a word or copy to clipboard...",
+            font=small_font, fg="#888888", bg=style_bg,
+        )
+        self._feedback_label.grid(row=row, column=0, sticky="ew", pady=(2, 5))
+
+        row += 1
+
+        # --- Fila 11: Botones Save y Close ---
+        button_frame = tk.Frame(main, bg=style_bg)
+        button_frame.grid(row=row, column=0, sticky="ew", pady=(5, 0))
+
+        # Botón "Save": empieza deshabilitado hasta que haya una palabra nueva.
+        # state=DISABLED: el botón no se puede pulsar (se activa cuando hay datos).
+        # fg="#1a1a2e" (texto oscuro) sobre bg="#5cb85c" (verde) = alto contraste.
+        self._save_button = tk.Button(
+            button_frame, text="Save", font=label_font,
+            fg="#1a1a2e", bg="#5cb85c", activebackground="#4cae4c",
+            activeforeground="#1a1a2e",
+            relief=tk.FLAT, padx=20, pady=5,
+            command=self._handle_save, state=tk.DISABLED,
+        )
+        self._save_button.pack(side=tk.LEFT, padx=(0, 10))
+
+        # Botón "Close": cierra la ventana (equivalente a pulsar Escape).
+        # fg="#e0e0e0" (texto claro) sobre bg="#555555" (gris medio) = legible.
+        tk.Button(
+            button_frame, text="Close", font=label_font,
+            fg="#e0e0e0", bg="#555555", activebackground="#666666",
+            activeforeground="#e0e0e0",
+            relief=tk.FLAT, padx=20, pady=5,
+            command=self._root.destroy,
+        ).pack(side=tk.LEFT)
+
+        # Botón "Delete": separado a la derecha para evitar pulsarlo por error.
+        # Solo se activa para palabras que ya están en la BD.
+        # fg="#1a1a2e" (texto oscuro) sobre bg="#d9534f" (rojo) = alto contraste.
+        self._delete_button = tk.Button(
+            button_frame, text="Delete", font=label_font,
+            fg="#1a1a2e", bg="#d9534f", activebackground="#c9302c",
+            activeforeground="#1a1a2e",
+            relief=tk.FLAT, padx=20, pady=5,
+            command=self._handle_delete, state=tk.DISABLED,
+        )
+        # pack(side=RIGHT) lo empuja al extremo derecho del frame,
+        # separándolo visualmente de Save y Close.
+        self._delete_button.pack(side=tk.RIGHT)
+
+    def _setup_markdown_tags(self) -> None:
+        """Configura los tags de formato Markdown en el widget de definición.
+
+        En tkinter, un "tag" es un nombre que se asocia a un estilo visual.
+        Cuando insertamos texto con text_widget.insert(END, "hola", "bold"),
+        el tag "bold" aplica la fuente en negrita a ese trozo de texto.
+        Aquí definimos qué aspecto tiene cada tag.
+        """
+        t = self._definition_text
+        base_size = 10
+
+        # tag_configure() define el estilo visual de cada tag.
+        t.tag_configure("bold", font=("Helvetica", base_size, "bold"))
+        t.tag_configure("italic", font=("Helvetica", base_size, "italic"))
+        # "Courier" es una fuente monoespaciada (todas las letras miden igual),
+        # ideal para mostrar código.
+        t.tag_configure("code", font=("Courier", base_size), foreground="#ce9178",
+                        background="#1e1e1e")
+        # Los encabezados h1, h2, h3 usan tamaños progresivamente más grandes.
+        t.tag_configure("h1", font=("Helvetica", base_size + 4, "bold"),
+                        foreground="#4a9eff")
+        t.tag_configure("h2", font=("Helvetica", base_size + 2, "bold"),
+                        foreground="#4a9eff")
+        t.tag_configure("h3", font=("Helvetica", base_size + 1, "bold"),
+                        foreground="#82aaff")
+        # lmargin1/lmargin2: margen izquierdo (primera línea / líneas siguientes).
+        t.tag_configure("blockquote", foreground="#888888",
+                        lmargin1=20, lmargin2=20)
+        t.tag_configure("list_bullet", foreground="#e0e0e0",
+                        lmargin1=15, lmargin2=25)
+
+    def _on_text_modified(self, event: tk.Event) -> None:
+        """Se ejecuta cuando cambia el contenido de cualquier campo de texto.
+
+        <<Modified>> se dispara cada vez que el widget Text pasa de "no
+        modificado" a "modificado". Tras procesarlo, reseteamos la bandera
+        con edit_modified(False) para que el evento pueda volver a dispararse.
+
+        Si el cambio fue programático (ej: display_result rellenando campos),
+        la bandera _updating_display está activa y no hacemos nada.
+
+        Args:
+            event: Evento de tkinter que contiene el widget que cambió.
+        """
+        # event.widget es el Text que disparó el evento.
+        widget = event.widget
+        # Solo actuar si el widget realmente se marcó como modificado.
+        if widget.edit_modified():
+            # Resetear la bandera para que el evento pueda volver a dispararse.
+            widget.edit_modified(False)
+            # Ignorar cambios programáticos (ej: display_result()).
+            if not self._updating_display:
+                self._enable_save()
+
+    def _enable_save(self) -> None:
+        """Activa el botón Save cuando el usuario edita cualquier campo.
+
+        Solo lo activa si hay una palabra en la cabecera (no tendría sentido
+        guardar si no hay palabra). Cambia el estado visual del botón a verde.
+        """
+        word = self._word_label.cget("text")
+        if word and self._save_button.cget("state") != "normal":
+            self._save_button.config(state=tk.NORMAL, bg="#5cb85c", fg="#1a1a2e")
+
+    def _toggle_preview(self) -> None:
+        """Alterna entre modo edición y modo preview Markdown.
+
+        - Modo edición: se ve el texto crudo con los asteriscos, etc.
+        - Modo preview: se ve el texto renderizado con negrita, cursiva, etc.
+        El usuario puede alternar pulsando el botón "Preview"/"Edit".
+        """
+        # Activar bandera para que los cambios programáticos no activen Save.
+        self._updating_display = True
+        if self._preview_mode:
+            # Volver a modo edición: restaurar el texto original (sin formato).
+            self._preview_mode = False
+            self._preview_btn.config(text="Preview", fg="#888888")
+            self._definition_text.config(state=tk.NORMAL)  # Habilitar edición.
+            self._definition_text.delete("1.0", tk.END)
+            self._definition_text.insert("1.0", self._raw_definition)
+        else:
+            # Entrar en preview: guardar el texto crudo y mostrar con formato.
+            self._raw_definition = self._definition_text.get("1.0", tk.END).strip()
+            self._preview_mode = True
+            self._preview_btn.config(text="Edit", fg=self._accent)
+            self._definition_text.config(state=tk.NORMAL)  # Para poder escribir en él.
+            _render_markdown(self._definition_text, self._raw_definition)
+            self._definition_text.config(state=tk.DISABLED)  # Bloquear edición en preview.
+        self._definition_text.edit_modified(False)
+        self._updating_display = False
+
+    def _trigger_lookup(self) -> None:
+        """Lee la palabra del campo de entrada y dispara la búsqueda.
+
+        Se ejecuta cuando el usuario pulsa Enter o el botón "Lookup".
+        """
+        word = self._entry.get().strip()
+        if word and self._on_lookup:
+            # Mostrar "Searching..." mientras se busca.
+            self._feedback_label.config(text="Searching...", fg="#888888")
+            # update_idletasks() fuerza a tkinter a dibujar el cambio AHORA,
+            # antes de que la búsqueda (que puede tardar) bloquee la interfaz.
+            self._root.update_idletasks()
+            # Llamar al callback de búsqueda (definido en app.py).
+            self._on_lookup(word)
+
+    def _poll_clipboard(self) -> None:
+        """Monitoriza el portapapeles del sistema y auto-rellena al detectar cambio.
+
+        Se ejecuta cada 800ms automáticamente. Si detecta que el usuario ha
+        copiado una sola palabra (sin espacios, solo letras), la pone en el
+        campo de búsqueda y lanza la búsqueda automáticamente.
+
+        Esto permite copiar una palabra en cualquier programa y que VocabLoc
+        la busque sin tener que escribirla manualmente.
+        """
+        # Si el checkbox "Pause clipboard" está marcado, no monitorizamos.
+        # .get() devuelve el valor actual del BooleanVar (True o False).
+        if not self._clipboard_paused.get():
+            try:
+                # clipboard_get() lee el contenido actual del portapapeles del sistema.
+                current = self._root.clipboard_get()
+            except tk.TclError:
+                # TclError ocurre si el portapapeles está vacío o contiene datos
+                # que no son texto (ej: una imagen).
+                current = ""
+
+            # Solo actuar si el portapapeles cambió respecto a la última vez.
+            if current and current != self._last_clipboard:
+                self._last_clipboard = current
+                text = current.strip()
+                # Filtros: solo buscar si es una sola palabra (sin espacios) y solo letras.
+                # Esto evita buscar frases enteras, URLs, números, etc.
+                if text and " " not in text and text.isalpha():
+                    self._entry.delete(0, tk.END)       # Borrar el campo de búsqueda.
+                    self._entry.insert(0, text)          # Escribir la palabra copiada.
+                    self._trigger_lookup()               # Buscar automáticamente.
+
+        # Programar la próxima comprobación dentro de 800ms.
+        # after(ms, función) llama a la función después de N milisegundos.
+        # Al llamarse a sí misma, crea un ciclo infinito de comprobaciones.
+        self._root.after(_CLIPBOARD_POLL_MS, self._poll_clipboard)
+
+    def display_result(
+        self,
+        word: str,
+        definition: str = "",
+        definition_es: str = "",
+        phonetic: str = "",
+        context: str = "",
+        status_text: str = "",
+        links: Optional[dict[str, str]] = None,
+        is_existing: bool = False,
+    ) -> None:
+        """Muestra el resultado de la búsqueda en la ventana.
+
+        Rellena todos los campos de la interfaz con los datos recibidos.
+        Se llama desde app.py después de que el controlador haga la búsqueda.
+
+        Args:
+            word: La palabra buscada.
+            definition: Definición en inglés.
+            definition_es: Definición en español.
+            phonetic: Fonética de la palabra (ej: "/həˈloʊ/").
+            context: Frase de contexto.
+            status_text: Texto de estado (ej. "Reviewed 3 times").
+            links: Diccionario de enlaces externos {nombre: url}.
+            is_existing: Si True, deshabilita el botón de guardar
+                         (porque la palabra ya está en la BD).
+        """
+        # Actualizar las etiquetas de la cabecera.
+        # .config(text=...) cambia el texto mostrado por un widget.
+        self._word_label.config(text=word)
+        self._phonetic_label.config(text=phonetic)
+        self._status_label.config(text=status_text)
+
+        # Si estábamos en modo preview, volver al modo edición.
+        if self._preview_mode:
+            self._preview_mode = False
+            self._preview_btn.config(text="Preview", fg="#888888")
+            self._definition_text.config(state=tk.NORMAL)
+
+        # Activar la bandera para que _on_text_modified ignore los cambios
+        # que vamos a hacer programáticamente (rellenar los campos).
+        self._updating_display = True
+
+        # Rellenar el campo de definición en inglés.
+        self._raw_definition = definition
+        self._definition_text.delete("1.0", tk.END)    # Borrar contenido anterior.
+        self._definition_text.insert("1.0", definition) # Insertar el nuevo texto.
+
+        # Rellenar el campo de definición en español.
+        self._definition_es_text.delete("1.0", tk.END)
+        self._definition_es_text.insert("1.0", definition_es)
+
+        # Rellenar el campo de contexto.
+        self._context_text.delete("1.0", tk.END)
+        self._context_text.insert("1.0", context)
+
+        # Resetear las banderas de modificación de cada widget y desactivar
+        # la bandera de actualización programática.
+        self._definition_text.edit_modified(False)
+        self._definition_es_text.edit_modified(False)
+        self._context_text.edit_modified(False)
+        self._updating_display = False
+
+        # Si la palabra ya existe en la BD:
+        #   - Desactivar "Save" (no tiene sentido guardarla de nuevo).
+        #   - Activar "Delete" (puede querer eliminarla).
+        # Si es nueva: al revés.
+        if is_existing:
+            self._save_button.config(state=tk.DISABLED, bg="#555555", fg="#888888")
+            self._delete_button.config(state=tk.NORMAL, bg="#d9534f", fg="#1a1a2e")
+        else:
+            self._save_button.config(state=tk.NORMAL, bg="#5cb85c", fg="#1a1a2e")
+            self._delete_button.config(state=tk.DISABLED, bg="#555555", fg="#888888")
+
+        # --- Reconstruir los enlaces externos (Linguee, Cambridge, etc.) ---
+        # Primero eliminar los enlaces anteriores.
+        # winfo_children() devuelve todos los widgets hijos del frame.
+        for widget in self._links_frame.winfo_children():
+            widget.destroy()
+
+        self._links = links or {}
+        for name, url in self._links.items():
+            # Crear cada enlace como una etiqueta clicable (simula un hipervínculo).
+            btn = tk.Label(
+                self._links_frame, text=name, font=("Helvetica", 9, "underline"),
+                fg="#4a9eff", bg="#2b2b2b", cursor="hand2",
+            )
+            btn.pack(side=tk.LEFT, padx=(0, 15))
+            # bind() conecta el clic con _handle_link.
+            # n=name, u=url capturan los valores actuales en la lambda
+            # (sin esto, todas las lambdas usarían el último valor del bucle).
+            btn.bind("<Button-1>", lambda e, n=name, u=url: self._handle_link(n, u))
+
+        # Limpiar el mensaje de feedback.
+        self._feedback_label.config(text="", fg="#888888")
+
+    def show_feedback(self, message: str, color: str = "#66bb6a") -> None:
+        """Muestra un mensaje de feedback temporal (desaparece en 2 segundos).
+
+        Se usa para mostrar confirmaciones como "Saved!" o errores como
+        "Already exists." tras pulsar el botón de guardar.
+
+        Args:
+            message: Texto a mostrar (ej. "Saved!").
+            color: Color del texto (verde por defecto para éxito).
+        """
+        self._feedback_label.config(text=message, fg=color)
+        self._save_button.config(state=tk.DISABLED, bg="#555555", fg="#888888")
+        # after(2000, ...) ejecuta la lambda después de 2000ms (2 segundos)
+        # para borrar el mensaje automáticamente.
+        self._root.after(2000, lambda: self._feedback_label.config(text="", fg="#888888"))
+
+    def _handle_save(self) -> None:
+        """Maneja el evento de guardar cuando el usuario pulsa "Save".
+
+        Lee los valores actuales de todos los campos de la interfaz y
+        los pasa al callback on_save (definido en app.py).
+        """
+        # Si estamos en modo preview, usar el texto crudo guardado
+        # (porque el widget muestra texto renderizado, no editable).
+        if self._preview_mode:
+            definition = self._raw_definition
+        else:
+            definition = self._definition_text.get("1.0", tk.END).strip()
+        # .cget("text") lee el texto actual de una etiqueta (Label).
+        word = self._word_label.cget("text")
+        definition_es = self._definition_es_text.get("1.0", tk.END).strip()
+        context = self._context_text.get("1.0", tk.END).strip()
+        # Llamar al callback que se encargará de guardar en la base de datos.
+        if self._on_save:
+            self._on_save(word, definition, definition_es, context)
+
+    def _handle_delete(self) -> None:
+        """Maneja el evento de eliminar cuando el usuario pulsa "Delete".
+
+        Muestra un diálogo de confirmación antes de eliminar para evitar
+        borrados accidentales. Si el usuario confirma, llama al callback
+        on_delete (definido en app.py).
+        """
+        word = self._word_label.cget("text")
+        if not word:
+            return
+        # messagebox.askyesno() muestra un diálogo con botones "Sí" y "No".
+        # Devuelve True si el usuario pulsa "Sí", False si pulsa "No".
+        confirmed = messagebox.askyesno(
+            "Confirm deletion",
+            f"Delete '{word}' from your vocabulary?",
+        )
+        if confirmed and self._on_delete:
+            self._on_delete(word)
+
+    def _search_definition_en(self) -> None:
+        """Busca la definición en inglés y actualiza la caja de texto.
+
+        Se ejecuta al pulsar el botón de búsqueda junto a "Definition:".
+        Lee la palabra de la cabecera y pide una nueva definición en inglés
+        al callback on_search_en. Si obtiene resultado, reemplaza el contenido.
+        """
+        word = self._word_label.cget("text")
+        if not word or not self._on_search_en:
+            return
+        self._feedback_label.config(text="Searching EN...", fg="#888888")
+        self._root.update_idletasks()
+        result = self._on_search_en(word)
+        if result:
+            # Salir de preview si estaba activo.
+            if self._preview_mode:
+                self._preview_mode = False
+                self._preview_btn.config(text="Preview", fg="#888888")
+                self._definition_text.config(state=tk.NORMAL)
+            self._raw_definition = result
+            self._definition_text.delete("1.0", tk.END)
+            self._definition_text.insert("1.0", result)
+            self._feedback_label.config(text="", fg="#888888")
+        else:
+            self._feedback_label.config(text="No EN definition found.", fg="#ff6b6b")
+            self._root.after(2000, lambda: self._feedback_label.config(text="", fg="#888888"))
+
+    def _search_definition_es(self) -> None:
+        """Busca la definición en español y actualiza la caja de texto.
+
+        Se ejecuta al pulsar el botón de búsqueda junto a "Definición (ES):".
+        Lee la palabra de la cabecera y la definición en inglés actual,
+        y pide una nueva definición en español al callback on_search_es.
+        """
+        word = self._word_label.cget("text")
+        if not word or not self._on_search_es:
+            return
+        # Pasar también la definición en inglés actual por si necesita traducirla.
+        if self._preview_mode:
+            definition_en = self._raw_definition
+        else:
+            definition_en = self._definition_text.get("1.0", tk.END).strip()
+        self._feedback_label.config(text="Searching ES...", fg="#888888")
+        self._root.update_idletasks()
+        result = self._on_search_es(word, definition_en)
+        if result:
+            self._definition_es_text.delete("1.0", tk.END)
+            self._definition_es_text.insert("1.0", result)
+            self._feedback_label.config(text="", fg="#888888")
+        else:
+            self._feedback_label.config(text="No ES definition found.", fg="#ff6b6b")
+            self._root.after(2000, lambda: self._feedback_label.config(text="", fg="#888888"))
+
+    def _handle_link(self, name: str, url: str) -> None:
+        """Maneja el clic en un enlace externo (Linguee, Cambridge, etc.).
+
+        Args:
+            name: Nombre del diccionario.
+            url: URL a abrir en el navegador.
+        """
+        if self._on_open_link:
+            self._on_open_link(name, url)
+
+    def run(self) -> None:
+        """Inicia el mainloop de tkinter.
+
+        mainloop() es un bucle infinito que mantiene la ventana abierta,
+        escucha eventos (clics, teclas, etc.) y llama a los handlers
+        correspondientes. El programa se queda "parado" aquí hasta que
+        el usuario cierra la ventana.
+        """
+        self._root.mainloop()
