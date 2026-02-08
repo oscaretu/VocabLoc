@@ -119,6 +119,26 @@ class DatabaseManager:
         except sqlite3.OperationalError:
             pass
 
+        # --- Migraciones SRS (repetición espaciada) ---
+        # Estas columnas almacenan el estado del algoritmo SM-2 para cada palabra.
+        # ease_factor: factor de facilidad (2.5 = valor por defecto SM-2).
+        # srs_interval: días hasta el próximo repaso.
+        # srs_repetitions: aciertos consecutivos (se resetea a 0 con un fallo).
+        # next_review: fecha ISO del próximo repaso (NULL = nunca revisada).
+        srs_columns = [
+            ("ease_factor", "REAL DEFAULT 2.5"),
+            ("srs_interval", "INTEGER DEFAULT 0"),
+            ("srs_repetitions", "INTEGER DEFAULT 0"),
+            ("next_review", "TEXT"),
+        ]
+        for col_name, col_type in srs_columns:
+            try:
+                conn.execute(f"ALTER TABLE vocabulary ADD COLUMN {col_name} {col_type}")
+                conn.commit()
+                logger.debug("Migration: added '%s' column", col_name)
+            except sqlite3.OperationalError:
+                pass
+
         logger.debug("Table 'vocabulary' ready")
 
     def add_word(
@@ -313,6 +333,104 @@ class DatabaseManager:
         # "List comprehension": forma compacta de crear una lista.
         # Equivale a: lista = []; for row in filas: lista.append(dict(row))
         return [dict(row) for row in cursor.fetchall()]
+
+    def get_next_due_word(self) -> Optional[dict]:
+        """Obtiene la siguiente palabra pendiente de repaso SRS.
+
+        Prioridad:
+          1. Palabras nunca revisadas (next_review IS NULL), ordenadas por
+             fecha de alta (las más antiguas primero).
+          2. Palabras cuyo next_review ya pasó (las más vencidas primero).
+
+        Se excluyen las palabras cuyo next_review está en el futuro
+        (aún no toca repasarlas).
+
+        Returns:
+            Diccionario con los datos de la palabra, o None si no hay pendientes.
+        """
+        conn = self._get_connection()
+        now = datetime.now().isoformat()
+        # UNION ALL combina dos consultas: primero las nunca revisadas,
+        # luego las vencidas. LIMIT 1 devuelve solo la primera.
+        sql = (
+            "SELECT * FROM vocabulary WHERE next_review IS NULL "
+            "ORDER BY date_added ASC LIMIT 1"
+        )
+        logger.debug("SQL (due NULL): %s", sql)
+        cursor = conn.execute(sql)
+        row = cursor.fetchone()
+        if row is not None:
+            logger.debug("Next due word (never reviewed): '%s'", row["word"])
+            return dict(row)
+
+        # Si no hay palabras sin revisar, buscar las vencidas.
+        sql_due = (
+            "SELECT * FROM vocabulary WHERE next_review <= ? "
+            "ORDER BY next_review ASC LIMIT 1"
+        )
+        logger.debug("SQL (due overdue): %s | params: ('%s',)", sql_due, now)
+        cursor = conn.execute(sql_due, (now,))
+        row = cursor.fetchone()
+        if row is not None:
+            logger.debug("Next due word (overdue): '%s'", row["word"])
+            return dict(row)
+
+        logger.debug("No due words found")
+        return None
+
+    def update_srs_data(
+        self,
+        word: str,
+        ease_factor: float,
+        srs_interval: int,
+        srs_repetitions: int,
+        next_review: str,
+    ) -> bool:
+        """Actualiza los datos SRS de una palabra tras calificar un repaso.
+
+        Args:
+            word: La palabra a actualizar.
+            ease_factor: Nuevo factor de facilidad.
+            srs_interval: Nuevo intervalo en días.
+            srs_repetitions: Nuevo contador de aciertos consecutivos.
+            next_review: Fecha ISO del próximo repaso.
+
+        Returns:
+            True si se actualizó, False si la palabra no existe.
+        """
+        conn = self._get_connection()
+        normalized = word.lower().strip()
+        sql = ("UPDATE vocabulary SET ease_factor = ?, srs_interval = ?, "
+               "srs_repetitions = ?, next_review = ?, date_modified = ? "
+               "WHERE word = ?")
+        now = datetime.now().isoformat()
+        params = (ease_factor, srs_interval, srs_repetitions, next_review,
+                  now, normalized)
+        logger.debug("SQL: %s | params: %s", sql, params)
+        cursor = conn.execute(sql, params)
+        conn.commit()
+        updated = cursor.rowcount > 0
+        logger.debug("SRS update for '%s': %s", normalized, "OK" if updated else "not found")
+        return updated
+
+    def get_due_count(self) -> int:
+        """Cuenta cuántas palabras están pendientes de repaso.
+
+        Incluye palabras nunca revisadas (next_review IS NULL) y
+        palabras cuyo next_review ya pasó.
+
+        Returns:
+            Número de palabras pendientes de repaso.
+        """
+        conn = self._get_connection()
+        now = datetime.now().isoformat()
+        sql = ("SELECT COUNT(*) FROM vocabulary "
+               "WHERE next_review IS NULL OR next_review <= ?")
+        logger.debug("SQL: %s | params: ('%s',)", sql, now)
+        cursor = conn.execute(sql, (now,))
+        count = cursor.fetchone()[0]
+        logger.debug("Due count: %d", count)
+        return count
 
     def close(self) -> None:
         """Cierra la conexión a la base de datos.

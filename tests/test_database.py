@@ -15,6 +15,7 @@ se crea y destruye automáticamente (gracias al fixture 'db').
 
 import sqlite3
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # pytest: framework de testing para Python. Proporciona 'assert' mejorados,
@@ -167,3 +168,97 @@ class TestDateModified:
         assert updated["date_modified"] > original_modified
         # date_added no debe cambiar nunca.
         assert updated["date_added"] == original["date_added"]
+
+
+class TestSRSData:
+    """Verifica que las columnas SRS tienen valores por defecto correctos."""
+
+    def test_add_word_has_srs_defaults(self, db: DatabaseManager) -> None:
+        """Al añadir una palabra, los campos SRS deben tener valores por defecto."""
+        db.add_word("neuron", "A nerve cell")
+        result = db.get_word("neuron")
+        assert result is not None
+        assert result["ease_factor"] == 2.5
+        assert result["srs_interval"] == 0
+        assert result["srs_repetitions"] == 0
+        assert result["next_review"] is None
+
+
+class TestGetNextDueWord:
+    """Verifica la selección de la próxima palabra para repaso."""
+
+    def test_none_when_empty(self, db: DatabaseManager) -> None:
+        """Si la BD está vacía, debe devolver None."""
+        assert db.get_next_due_word() is None
+
+    def test_returns_null_first(self, db: DatabaseManager) -> None:
+        """Palabras nunca revisadas (next_review=NULL) tienen prioridad."""
+        db.add_word("alpha", "First letter")
+        result = db.get_next_due_word()
+        assert result is not None
+        assert result["word"] == "alpha"
+
+    def test_returns_most_overdue(self, db: DatabaseManager) -> None:
+        """Entre palabras vencidas, devuelve la más vencida (next_review más antiguo)."""
+        db.add_word("old", "Ancient")
+        db.add_word("new", "Recent")
+        # Poner ambas como vencidas, pero "old" más vencida.
+        past_old = (datetime.now() - timedelta(days=5)).isoformat()
+        past_new = (datetime.now() - timedelta(days=1)).isoformat()
+        db.update_srs_data("old", 2.5, 1, 1, past_old)
+        db.update_srs_data("new", 2.5, 1, 1, past_new)
+        result = db.get_next_due_word()
+        assert result is not None
+        assert result["word"] == "old"
+
+    def test_ignores_future(self, db: DatabaseManager) -> None:
+        """Palabras con next_review en el futuro no deben aparecer."""
+        db.add_word("future", "Tomorrow")
+        future = (datetime.now() + timedelta(days=10)).isoformat()
+        db.update_srs_data("future", 2.5, 6, 2, future)
+        assert db.get_next_due_word() is None
+
+
+class TestUpdateSRSData:
+    """Verifica la actualización de datos SRS."""
+
+    def test_updates_all_srs_fields(self, db: DatabaseManager) -> None:
+        """update_srs_data debe actualizar los 4 campos SRS."""
+        db.add_word("quiz", "A test")
+        next_rev = (datetime.now() + timedelta(days=6)).isoformat()
+        assert db.update_srs_data("quiz", 2.6, 6, 2, next_rev) is True
+
+        result = db.get_word("quiz")
+        assert result is not None
+        assert result["ease_factor"] == 2.6
+        assert result["srs_interval"] == 6
+        assert result["srs_repetitions"] == 2
+        assert result["next_review"] == next_rev
+
+    def test_returns_false_if_not_exists(self, db: DatabaseManager) -> None:
+        """update_srs_data debe devolver False si la palabra no existe."""
+        assert db.update_srs_data("ghost", 2.5, 1, 1, "2026-01-01") is False
+
+
+class TestGetDueCount:
+    """Verifica el conteo de palabras pendientes de repaso."""
+
+    def test_zero_when_empty(self, db: DatabaseManager) -> None:
+        """BD vacía: conteo = 0."""
+        assert db.get_due_count() == 0
+
+    def test_counts_null_and_overdue(self, db: DatabaseManager) -> None:
+        """Cuenta palabras con next_review=NULL y las vencidas."""
+        db.add_word("one", "First")         # NULL → pendiente.
+        db.add_word("two", "Second")        # NULL → pendiente.
+        db.add_word("three", "Third")
+        past = (datetime.now() - timedelta(days=1)).isoformat()
+        db.update_srs_data("three", 2.5, 1, 1, past)  # Vencida → pendiente.
+        assert db.get_due_count() == 3
+
+    def test_excludes_future(self, db: DatabaseManager) -> None:
+        """Palabras con next_review en el futuro no se cuentan."""
+        db.add_word("soon", "Later")
+        future = (datetime.now() + timedelta(days=10)).isoformat()
+        db.update_srs_data("soon", 2.5, 6, 2, future)
+        assert db.get_due_count() == 0

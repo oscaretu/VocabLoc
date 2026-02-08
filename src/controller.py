@@ -23,6 +23,7 @@ from typing import Optional
 
 from src.database import DatabaseManager
 from src.dictionary_api import lookup_spanish, lookup_word
+from src.srs import calculate_sm2
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,34 @@ class LookupResult:
     source_url: str = ""
     date_added: str = ""
     date_modified: str = ""
+
+
+@dataclass
+class QuizCard:
+    """Tarjeta de repaso para el modo quiz.
+
+    Contiene los datos de una palabra pendiente de repaso y la información
+    SRS necesaria para calcular el siguiente intervalo tras la calificación.
+
+    Attributes:
+        word: La palabra a repasar.
+        definition: Definición en inglés.
+        definition_es: Definición en español.
+        context_sentence: Frase de contexto.
+        ease_factor: Factor de facilidad actual (SM-2).
+        srs_interval: Intervalo actual en días (SM-2).
+        srs_repetitions: Aciertos consecutivos actuales (SM-2).
+        due_count: Número total de palabras pendientes de repaso.
+    """
+
+    word: str
+    definition: str
+    definition_es: str
+    context_sentence: str
+    ease_factor: float
+    srs_interval: int
+    srs_repetitions: int
+    due_count: int
 
 
 class Controller:
@@ -260,3 +289,72 @@ class Controller:
         else:
             logger.warning("Word '%s' not found for deletion", word)
         return deleted
+
+    def get_quiz_card(self) -> Optional[QuizCard]:
+        """Obtiene la siguiente tarjeta de repaso para el modo quiz.
+
+        Consulta la base de datos para encontrar la palabra más urgente
+        de repasar y devuelve sus datos junto con el conteo total de
+        palabras pendientes.
+
+        Returns:
+            QuizCard con los datos de la tarjeta, o None si no hay pendientes.
+        """
+        row = self._db.get_next_due_word()
+        if row is None:
+            logger.debug("No quiz cards due")
+            return None
+        due_count = self._db.get_due_count()
+        logger.info("Quiz card: '%s' (due: %d)", row["word"], due_count)
+        return QuizCard(
+            word=row["word"],
+            definition=row.get("definition", ""),
+            definition_es=row.get("definition_es", ""),
+            context_sentence=row.get("context_sentence", ""),
+            ease_factor=row.get("ease_factor", 2.5),
+            srs_interval=row.get("srs_interval", 0),
+            srs_repetitions=row.get("srs_repetitions", 0),
+            due_count=due_count,
+        )
+
+    def rate_quiz_card(self, word: str, quality: int) -> bool:
+        """Califica una tarjeta de repaso y actualiza sus datos SRS.
+
+        Lee el estado SRS actual de la palabra, ejecuta el algoritmo SM-2
+        con la calificación del usuario, guarda los nuevos valores e
+        incrementa el contador de repasos.
+
+        Args:
+            word: La palabra calificada.
+            quality: Calificación del usuario (1=Again, 3=Hard, 4=Good, 5=Easy).
+
+        Returns:
+            True si se actualizó correctamente, False si la palabra no existe.
+        """
+        row = self._db.get_word(word)
+        if row is None:
+            logger.warning("Cannot rate '%s': not found in DB", word)
+            return False
+
+        # Calcular nuevos parámetros SRS con el algoritmo SM-2.
+        result = calculate_sm2(
+            quality=quality,
+            ease_factor=row.get("ease_factor", 2.5),
+            interval=row.get("srs_interval", 0),
+            repetitions=row.get("srs_repetitions", 0),
+        )
+        logger.info(
+            "SM-2 for '%s' (q=%d): ef=%.2f, interval=%d, reps=%d, next=%s",
+            word, quality, result.ease_factor, result.interval,
+            result.repetitions, result.next_review,
+        )
+
+        # Guardar los nuevos valores SRS en la base de datos.
+        updated = self._db.update_srs_data(
+            word, result.ease_factor, result.interval,
+            result.repetitions, result.next_review,
+        )
+        # Incrementar también el contador general de repasos.
+        if updated:
+            self._db.update_review_count(word)
+        return updated
