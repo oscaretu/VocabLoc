@@ -358,3 +358,38 @@ class Controller:
         if updated:
             self._db.update_review_count(word)
         return updated
+
+    def get_quiz_card_any(self) -> Optional[QuizCard]:
+        """Obtiene una tarjeta de repaso ignorando las fechas de next_review.
+
+        Se usa cuando el usuario pulsa "Quiz Again" para repasar aunque
+        no haya palabras vencidas. Devuelve la palabra con la fecha de
+        repaso más cercana (o nunca revisada).
+
+        Returns:
+            QuizCard con los datos de la tarjeta, o None si la BD está vacía.
+        """
+        row = self._db.get_next_word_any()
+        if row is None:
+            logger.debug("No words in database for forced quiz")
+            return None
+        total = self._db.get_total_word_count()
+        logger.info("Quiz card (forced): '%s' (total: %d)", row["word"], total)
+        return QuizCard(
+            word=row["word"],
+            definition=row.get("definition", ""),
+            definition_es=row.get("definition_es", ""),
+            context_sentence=row.get("context_sentence", ""),
+            ease_factor=row.get("ease_factor", 2.5),
+            srs_interval=row.get("srs_interval", 0),
+            srs_repetitions=row.get("srs_repetitions", 0),
+            due_count=total,
+        )
+
+    def get_earliest_review_date(self) -> Optional[str]:
+        """Obtiene la fecha del próximo repaso programado.
+
+        Returns:
+            Fecha ISO del próximo repaso, o None si no hay repasos programados.
+        """
+        return self._db.get_earliest_review_date()

@@ -42,6 +42,10 @@ class App:
         # Crear el controlador que coordina la lógica de búsqueda/guardado.
         self._controller = Controller(self._db)
         self._window: Optional[VocabLocWindow] = None
+        # Indica si el quiz está en modo forzado (ignorar fechas de SM-2).
+        # Se activa al pulsar "Quiz Again" y se mantiene durante toda la sesión
+        # de quiz forzado, hasta que el usuario inicie un quiz normal o salga.
+        self._quiz_force_mode: bool = False
 
     def run(self) -> None:
         """Crea la ventana gráfica y arranca la aplicación.
@@ -57,8 +61,9 @@ class App:
             on_search_en=self._handle_search_en, # Se llama al pulsar buscar EN.
             on_search_es=self._handle_search_es, # Se llama al pulsar buscar ES.
             on_open_link=self._handle_link,      # Se llama al pulsar un enlace externo.
-            on_quiz_start=self._handle_quiz_start,  # Se llama al pulsar Quiz.
-            on_quiz_rate=self._handle_quiz_rate,    # Se llama al calificar una tarjeta.
+            on_quiz_start=self._handle_quiz_start,        # Se llama al pulsar Quiz.
+            on_quiz_rate=self._handle_quiz_rate,          # Se llama al calificar una tarjeta.
+            on_quiz_force_start=self._handle_quiz_force,  # Se llama al pulsar Quiz Again.
         )
         # run() inicia el mainloop de tkinter (bucle infinito que escucha eventos).
         self._window.run()
@@ -223,10 +228,13 @@ class App:
         """Callback del botón Quiz: carga la primera tarjeta o muestra 'vacío'.
 
         Pide al controlador la siguiente tarjeta pendiente de repaso.
-        Si hay tarjetas, entra en modo quiz. Si no, muestra un mensaje.
+        Si hay tarjetas, entra en modo quiz. Si no, muestra un mensaje
+        con la fecha del próximo repaso y un botón para forzar el quiz.
         """
         if not self._window:
             return
+        # Un quiz normal siempre desactiva el modo forzado.
+        self._quiz_force_mode = False
         card = self._controller.get_quiz_card()
         if card:
             self._window.enter_quiz_mode(
@@ -237,9 +245,10 @@ class App:
                 due_count=card.due_count,
             )
         else:
+            next_date = self._controller.get_earliest_review_date() or ""
             self._window.enter_quiz_mode(word="", definition="", definition_es="",
                                          context="", due_count=0)
-            self._window.show_quiz_empty()
+            self._window.show_quiz_empty(next_review_date=next_date)
 
     def _handle_quiz_rate(self, word: str, quality: int) -> None:
         """Callback de calificación: registra el resultado y carga la siguiente tarjeta.
@@ -251,8 +260,34 @@ class App:
         if not self._window:
             return
         self._controller.rate_quiz_card(word, quality)
-        # Cargar la siguiente tarjeta.
-        card = self._controller.get_quiz_card()
+        # Cargar la siguiente tarjeta. Si estamos en modo forzado, ignorar fechas.
+        if self._quiz_force_mode:
+            card = self._controller.get_quiz_card_any()
+        else:
+            card = self._controller.get_quiz_card()
+        if card:
+            self._window.enter_quiz_mode(
+                word=card.word,
+                definition=card.definition,
+                definition_es=card.definition_es,
+                context=card.context_sentence,
+                due_count=card.due_count,
+            )
+        else:
+            next_date = self._controller.get_earliest_review_date() or ""
+            self._window.show_quiz_empty(next_review_date=next_date)
+
+    def _handle_quiz_force(self) -> None:
+        """Callback de 'Quiz Again': repasa todas las palabras ignorando fechas.
+
+        Activa el modo forzado para toda la sesión de quiz: las siguientes
+        tarjetas también se cargarán ignorando las fechas de SM-2, sin
+        necesidad de pulsar 'Quiz Again' tras cada calificación.
+        """
+        if not self._window:
+            return
+        self._quiz_force_mode = True
+        card = self._controller.get_quiz_card_any()
         if card:
             self._window.enter_quiz_mode(
                 word=card.word,

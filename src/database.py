@@ -432,6 +432,59 @@ class DatabaseManager:
         logger.debug("Due count: %d", count)
         return count
 
+    def get_next_word_any(self) -> Optional[dict]:
+        """Obtiene una palabra para repaso ignorando la fecha de next_review.
+
+        Se usa en el modo "Quiz Again" cuando el usuario quiere repasar
+        aunque no haya palabras vencidas. Prioriza las más vencidas primero,
+        luego las que tienen next_review más cercano.
+
+        Returns:
+            Diccionario con los datos de la palabra, o None si la BD está vacía.
+        """
+        conn = self._get_connection()
+        # Ordenar por next_review ASC: primero NULL (nunca revisadas),
+        # luego las más vencidas, luego las más próximas.
+        sql = "SELECT * FROM vocabulary ORDER BY next_review ASC LIMIT 1"
+        logger.debug("SQL (any word): %s", sql)
+        cursor = conn.execute(sql)
+        row = cursor.fetchone()
+        if row is not None:
+            logger.debug("Next word (any): '%s'", row["word"])
+            return dict(row)
+        logger.debug("No words in database")
+        return None
+
+    def get_earliest_review_date(self) -> Optional[str]:
+        """Obtiene la fecha de repaso más cercana entre todas las palabras.
+
+        Solo considera palabras con next_review en el futuro (ya programadas).
+        Se usa para mostrar al usuario cuándo será su próximo repaso.
+
+        Returns:
+            Fecha ISO del próximo repaso, o None si no hay palabras programadas.
+        """
+        conn = self._get_connection()
+        now = datetime.now().isoformat()
+        sql = ("SELECT MIN(next_review) FROM vocabulary "
+               "WHERE next_review IS NOT NULL AND next_review > ?")
+        logger.debug("SQL: %s | params: ('%s',)", sql, now)
+        cursor = conn.execute(sql, (now,))
+        row = cursor.fetchone()
+        result = row[0] if row else None
+        logger.debug("Earliest review date: %s", result)
+        return result
+
+    def get_total_word_count(self) -> int:
+        """Cuenta el número total de palabras en la base de datos.
+
+        Returns:
+            Número total de palabras.
+        """
+        conn = self._get_connection()
+        cursor = conn.execute("SELECT COUNT(*) FROM vocabulary")
+        return cursor.fetchone()[0]
+
     def close(self) -> None:
         """Cierra la conexión a la base de datos.
 

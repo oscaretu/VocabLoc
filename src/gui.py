@@ -161,6 +161,7 @@ class VocabLocWindow:
         on_open_link: Optional[Callable[[str, str], None]] = None,
         on_quiz_start: Optional[Callable[[], None]] = None,
         on_quiz_rate: Optional[Callable[[str, int], None]] = None,
+        on_quiz_force_start: Optional[Callable[[], None]] = None,
     ) -> None:
         # Guardar los callbacks como atributos para usarlos luego.
         self._on_lookup = on_lookup
@@ -171,6 +172,7 @@ class VocabLocWindow:
         self._on_open_link = on_open_link
         self._on_quiz_start = on_quiz_start
         self._on_quiz_rate = on_quiz_rate
+        self._on_quiz_force_start = on_quiz_force_start
         # Para detectar cambios en el portapapeles, guardamos el último valor.
         self._last_clipboard: str = ""
         # Control del modo preview (ver definición con formato Markdown).
@@ -282,6 +284,9 @@ class VocabLocWindow:
         self._entry.grid(row=0, column=0, sticky="ew", ipady=4)
         # bind("<Return>", ...): al pulsar Enter, ejecutar búsqueda.
         self._entry.bind("<Return>", lambda e: self._trigger_lookup())
+        # Si el usuario hace clic en el campo de búsqueda durante el quiz,
+        # salir del modo quiz para que pueda ver los resultados.
+        self._entry.bind("<Button-1>", lambda e: self._exit_quiz_if_active())
         # focus_set(): que el cursor empiece en este campo al abrir la ventana.
         self._entry.focus_set()
 
@@ -645,10 +650,32 @@ class VocabLocWindow:
                 command=lambda q=quality: self._handle_rate(q),
             ).pack(side=tk.LEFT, padx=(0, 8))
 
-        # Label para "No more reviews!" (oculto por defecto).
+        # Frame para "No more reviews!" con fecha y botón (oculto por defecto).
+        self._quiz_empty_frame = tk.Frame(self._quiz_frame, bg=style_bg)
+
+        # Mensaje principal: "Repaso completado".
         self._quiz_empty_label = tk.Label(
-            self._quiz_frame, text="", font=label_font, fg="#66bb6a", bg=style_bg,
+            self._quiz_empty_frame, text="", font=label_font,
+            fg="#66bb6a", bg=style_bg,
         )
+        self._quiz_empty_label.pack(pady=(30, 5))
+
+        # Fecha del próximo repaso.
+        self._quiz_next_review_label = tk.Label(
+            self._quiz_empty_frame, text="", font=small_font,
+            fg="#888888", bg=style_bg,
+        )
+        self._quiz_next_review_label.pack(pady=(0, 15))
+
+        # Botón "Quiz Again": permite repasar ignorando las fechas.
+        self._quiz_again_btn = tk.Button(
+            self._quiz_empty_frame, text="Quiz Again", font=label_font,
+            fg="#1a1a2e", bg="#f0ad4e", activebackground="#eea236",
+            activeforeground="#1a1a2e",
+            relief=tk.FLAT, padx=20, pady=5,
+            command=self._handle_quiz_force_start,
+        )
+        self._quiz_again_btn.pack(pady=(0, 5))
 
     def _setup_markdown_tags(self) -> None:
         """Configura los tags de formato Markdown en el widget de definición.
@@ -874,7 +901,7 @@ class VocabLocWindow:
         # Mostrar el botón "Show Answer" y ocultar la respuesta.
         self._quiz_show_btn.pack(pady=(10, 15))
         self._quiz_answer_frame.pack_forget()
-        self._quiz_empty_label.pack_forget()
+        self._quiz_empty_frame.pack_forget()
 
         # Colocar el quiz frame en el espacio de los widgets normales.
         self._quiz_frame.grid(row=2, column=0, sticky="nsew", rowspan=9)
@@ -904,14 +931,39 @@ class VocabLocWindow:
         if self._on_quiz_rate and self._quiz_current_word:
             self._on_quiz_rate(self._quiz_current_word, quality)
 
-    def show_quiz_empty(self) -> None:
-        """Muestra un mensaje indicando que no hay más tarjetas pendientes."""
+    def _handle_quiz_force_start(self) -> None:
+        """Maneja el clic en 'Quiz Again': repasa ignorando las fechas."""
+        if self._on_quiz_force_start:
+            self._on_quiz_force_start()
+
+    def _exit_quiz_if_active(self) -> None:
+        """Sale del modo quiz si está activo. Se llama al hacer clic en el campo de búsqueda."""
+        if self._quiz_mode:
+            self._exit_quiz_mode()
+
+    def show_quiz_empty(self, next_review_date: str = "") -> None:
+        """Muestra un mensaje indicando que no hay más tarjetas pendientes.
+
+        Args:
+            next_review_date: Fecha ISO del próximo repaso programado.
+                Si está vacía, no se muestra la fecha.
+        """
         self._quiz_answer_frame.pack_forget()
         self._quiz_show_btn.pack_forget()
         self._quiz_word_label.config(text="")
         self._quiz_due_label.config(text="")
         self._quiz_empty_label.config(text="No more reviews!\nAll caught up \u2714")
-        self._quiz_empty_label.pack(pady=(30, 0))
+
+        # Mostrar la fecha del próximo repaso si la hay.
+        if next_review_date:
+            date_fmt = self._format_date_es(next_review_date)
+            self._quiz_next_review_label.config(
+                text=f"Pr\u00f3ximo repaso: {date_fmt}"
+            )
+        else:
+            self._quiz_next_review_label.config(text="")
+
+        self._quiz_empty_frame.pack(pady=(10, 0))
 
     def _exit_quiz_mode(self) -> None:
         """Sale del modo quiz y restaura la interfaz normal."""
@@ -923,10 +975,11 @@ class VocabLocWindow:
         # restos visibles al reentrar en modo quiz.
         self._quiz_show_btn.pack_forget()
         self._quiz_answer_frame.pack_forget()
-        self._quiz_empty_label.pack_forget()
+        self._quiz_empty_frame.pack_forget()
         self._quiz_word_label.config(text="")
         self._quiz_due_label.config(text="")
         self._quiz_empty_label.config(text="")
+        self._quiz_next_review_label.config(text="")
 
         # Ocultar el quiz frame.
         self._quiz_frame.grid_remove()
