@@ -17,6 +17,7 @@ Conceptos clave de tkinter:
 
 import re
 import tkinter as tk               # 'tk' es el alias estándar para tkinter.
+from datetime import datetime       # Para convertir fechas ISO a formato español.
 from tkinter import font as tkfont  # Sub-módulo para gestionar fuentes tipográficas.
 from tkinter import messagebox      # Sub-módulo para diálogos emergentes (confirmar, avisar, etc.).
 # Callable[[str, str], None] significa "una función que recibe dos strings y
@@ -431,7 +432,26 @@ class VocabLocWindow:
 
         row += 1
 
-        # --- Fila 9: Contenedor para los enlaces externos ---
+        # --- Fila 9: Fechas de alta y última modificación (solo lectura) ---
+        dates_frame = tk.Frame(main, bg=style_bg)
+        dates_frame.grid(row=row, column=0, sticky="ew", pady=(4, 0))
+
+        # Label para la fecha de alta (cuándo se guardó por primera vez).
+        self._date_added_label = tk.Label(
+            dates_frame, text="", font=small_font, fg="#888888", bg=style_bg,
+            anchor="w",
+        )
+        self._date_added_label.pack(side=tk.LEFT)
+
+        # Label para la fecha de última modificación.
+        self._date_modified_label = tk.Label(
+            dates_frame, text="", font=small_font, fg="#888888", bg=style_bg,
+            anchor="w",
+        )
+        self._date_modified_label.pack(side=tk.LEFT, padx=(20, 0))
+
+        row += 1
+
         # Los enlaces (Linguee, Cambridge, etc.) se crean dinámicamente
         # en display_result() cada vez que se busca una palabra.
         self._links_frame = tk.Frame(main, bg=style_bg)
@@ -439,7 +459,7 @@ class VocabLocWindow:
 
         row += 1
 
-        # --- Fila 10: Mensaje de feedback ---
+        # --- Mensaje de feedback ---
         # Muestra mensajes temporales como "Saved!", "Already exists.", etc.
         self._feedback_label = tk.Label(
             main, text="Type a word or copy to clipboard...",
@@ -632,6 +652,24 @@ class VocabLocWindow:
         # Al llamarse a sí misma, crea un ciclo infinito de comprobaciones.
         self._root.after(_CLIPBOARD_POLL_MS, self._poll_clipboard)
 
+    @staticmethod
+    def _format_date_es(iso_str: str) -> str:
+        """Convierte una fecha ISO 8601 a formato español DD/MM/YYYY HH:MM.
+
+        Args:
+            iso_str: Fecha en formato ISO (ej: "2026-02-07T14:30:00.123456").
+
+        Returns:
+            Fecha formateada (ej: "07/02/2026 14:30"), o cadena vacía si falla.
+        """
+        if not iso_str:
+            return ""
+        try:
+            dt = datetime.fromisoformat(iso_str)
+            return dt.strftime("%d/%m/%Y %H:%M")
+        except (ValueError, TypeError):
+            return ""
+
     def display_result(
         self,
         word: str,
@@ -642,6 +680,8 @@ class VocabLocWindow:
         status_text: str = "",
         links: Optional[dict[str, str]] = None,
         is_existing: bool = False,
+        date_added: str = "",
+        date_modified: str = "",
     ) -> None:
         """Muestra el resultado de la búsqueda en la ventana.
 
@@ -658,12 +698,24 @@ class VocabLocWindow:
             links: Diccionario de enlaces externos {nombre: url}.
             is_existing: Si True, deshabilita el botón de guardar
                          (porque la palabra ya está en la BD).
+            date_added: Fecha de alta en formato ISO 8601.
+            date_modified: Fecha de última modificación en formato ISO 8601.
         """
         # Actualizar las etiquetas de la cabecera.
         # .config(text=...) cambia el texto mostrado por un widget.
         self._word_label.config(text=word)
         self._phonetic_label.config(text=phonetic)
         self._status_label.config(text=status_text)
+
+        # Actualizar las etiquetas de fechas (solo visibles para palabras existentes).
+        added_fmt = self._format_date_es(date_added)
+        modified_fmt = self._format_date_es(date_modified)
+        self._date_added_label.config(
+            text=f"Alta: {added_fmt}" if added_fmt else ""
+        )
+        self._date_modified_label.config(
+            text=f"Modificado: {modified_fmt}" if modified_fmt else ""
+        )
 
         # Si estábamos en modo preview, volver al modo edición.
         if self._preview_mode:

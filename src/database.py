@@ -110,6 +110,15 @@ class DatabaseManager:
             # 'pass' significa "no hacer nada", simplemente continuar.
             pass
 
+        # Migración: añadir columna 'date_modified' para registrar
+        # cuándo se editó por última vez una palabra.
+        try:
+            conn.execute("ALTER TABLE vocabulary ADD COLUMN date_modified TEXT")
+            conn.commit()
+            logger.debug("Migration: added 'date_modified' column")
+        except sqlite3.OperationalError:
+            pass
+
         logger.debug("Table 'vocabulary' ready")
 
     def add_word(
@@ -143,12 +152,15 @@ class DatabaseManager:
         # el valor correspondiente de 'params'. Esto previene inyección SQL
         # (un tipo de ataque donde alguien mete código malicioso en el texto).
         sql = ("INSERT INTO vocabulary "
-               "(word, definition, definition_es, context_sentence, source_url, date_added) "
-               "VALUES (?, ?, ?, ?, ?, ?)")
+               "(word, definition, definition_es, context_sentence, source_url, "
+               "date_added, date_modified) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?)")
         # datetime.now().isoformat() genera la fecha actual como texto,
         # por ejemplo: "2026-02-07T14:30:00.123456"
+        # La primera vez, date_modified es igual a date_added.
+        now = datetime.now().isoformat()
         params = (normalized, definition, definition_es, context_sentence,
-                  source_url, datetime.now().isoformat())
+                  source_url, now, now)
         logger.debug("SQL: %s | params: %s", sql, params)
         cursor = conn.execute(sql, params)
         # commit() graba los cambios en el archivo de la base de datos.
@@ -226,8 +238,9 @@ class DatabaseManager:
         conn = self._get_connection()
         normalized = word.lower().strip()
         sql = ("UPDATE vocabulary SET definition = ?, definition_es = ?, "
-               "context_sentence = ? WHERE word = ?")
-        params = (definition, definition_es, context_sentence, normalized)
+               "context_sentence = ?, date_modified = ? WHERE word = ?")
+        params = (definition, definition_es, context_sentence,
+                  datetime.now().isoformat(), normalized)
         logger.debug("SQL: %s | params: %s", sql, params)
         cursor = conn.execute(sql, params)
         conn.commit()
@@ -250,9 +263,10 @@ class DatabaseManager:
         """
         conn = self._get_connection()
         normalized = word.lower().strip()
-        sql = "UPDATE vocabulary SET definition_es = ? WHERE word = ?"
-        logger.debug("SQL: %s | params: ('%s', '%s')", sql, definition_es[:40], normalized)
-        cursor = conn.execute(sql, (definition_es, normalized))
+        sql = "UPDATE vocabulary SET definition_es = ?, date_modified = ? WHERE word = ?"
+        now = datetime.now().isoformat()
+        logger.debug("SQL: %s | params: ('%s', '%s', '%s')", sql, definition_es[:40], now, normalized)
+        cursor = conn.execute(sql, (definition_es, now, normalized))
         conn.commit()
         updated = cursor.rowcount > 0
         logger.debug("definition_es update for '%s': %s", normalized, "OK" if updated else "not found")
@@ -273,9 +287,12 @@ class DatabaseManager:
         conn = self._get_connection()
         normalized = word.lower().strip()
         # SET review_count = review_count + 1 incrementa el valor actual en 1.
-        sql = "UPDATE vocabulary SET review_count = review_count + 1 WHERE word = ?"
-        logger.debug("SQL: %s | params: ('%s',)", sql, normalized)
-        cursor = conn.execute(sql, (normalized,))
+        # También actualiza date_modified para registrar cuándo se repasó.
+        sql = ("UPDATE vocabulary SET review_count = review_count + 1, "
+               "date_modified = ? WHERE word = ?")
+        now = datetime.now().isoformat()
+        logger.debug("SQL: %s | params: ('%s', '%s')", sql, now, normalized)
+        cursor = conn.execute(sql, (now, normalized))
         conn.commit()
         # rowcount indica cuántas filas se modificaron. Si es 0, la palabra no existía.
         updated = cursor.rowcount > 0

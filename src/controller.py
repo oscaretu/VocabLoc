@@ -62,6 +62,8 @@ class LookupResult:
         context_sentence: Frase de contexto (solo para palabras existentes).
         review_count: Número de repasos (solo para palabras existentes).
         source_url: URL de origen (solo para palabras existentes).
+        date_added: Fecha de alta en formato ISO 8601 (solo para palabras existentes).
+        date_modified: Fecha de última modificación en formato ISO 8601 (solo para palabras existentes).
     """
 
     status: WordStatus
@@ -73,6 +75,8 @@ class LookupResult:
     context_sentence: str = ""
     review_count: int = 0
     source_url: str = ""
+    date_added: str = ""
+    date_modified: str = ""
 
 
 class Controller:
@@ -132,16 +136,20 @@ class Controller:
                 if definition_es:
                     self._db.update_definition_es(word, definition_es)
 
+            # Re-leer la fila actualizada para obtener review_count y
+            # date_modified frescos (update_review_count los acaba de escribir).
+            refreshed = self._db.get_word(word) or existing
+
             return LookupResult(
                 status=WordStatus.EXISTING,
-                word=existing["word"],
-                definition=existing["definition"],
+                word=refreshed["word"],
+                definition=refreshed["definition"],
                 definition_es=definition_es,
-                context_sentence=existing.get("context_sentence", ""),
-                # +1 porque update_review_count ya incrementó en la DB,
-                # pero 'existing' tiene el valor anterior.
-                review_count=existing["review_count"] + 1,
-                source_url=existing.get("source_url", ""),
+                context_sentence=refreshed.get("context_sentence", ""),
+                review_count=refreshed["review_count"],
+                source_url=refreshed.get("source_url", ""),
+                date_added=refreshed.get("date_added", ""),
+                date_modified=refreshed.get("date_modified", ""),
             )
 
         # --- Paso 2: Buscar en APIs externas (inglés) ---

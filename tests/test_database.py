@@ -14,6 +14,7 @@ se crea y destruye automáticamente (gracias al fixture 'db').
 """
 
 import sqlite3
+import time
 from pathlib import Path
 
 # pytest: framework de testing para Python. Proporciona 'assert' mejorados,
@@ -134,3 +135,35 @@ class TestUpdateReviewCount:
     def test_update_nonexistent_word_returns_false(self, db: DatabaseManager) -> None:
         """Intentar incrementar una palabra que no existe debe devolver False."""
         assert db.update_review_count("ghost") is False
+
+
+class TestDateModified:
+    """Verifica que date_modified se gestiona correctamente."""
+
+    def test_add_word_sets_date_modified(self, db: DatabaseManager) -> None:
+        """Al añadir una palabra, date_modified debe tener el mismo valor que date_added."""
+        db.add_word("fresh", "Brand new")
+        result = db.get_word("fresh")
+        assert result is not None
+        assert result["date_added"] is not None
+        assert result["date_modified"] is not None
+        # La primera vez, ambas fechas son iguales.
+        assert result["date_modified"] == result["date_added"]
+
+    def test_update_word_changes_date_modified(self, db: DatabaseManager) -> None:
+        """Al actualizar una palabra, date_modified debe ser posterior a date_added."""
+        db.add_word("evolve", "To develop gradually")
+        original = db.get_word("evolve")
+        assert original is not None
+        original_modified = original["date_modified"]
+
+        # Pequeña pausa para garantizar que el timestamp cambie.
+        time.sleep(0.05)
+        db.update_word("evolve", "To change over time", context_sentence="Species evolve.")
+
+        updated = db.get_word("evolve")
+        assert updated is not None
+        # date_modified debe haber cambiado a un valor posterior.
+        assert updated["date_modified"] > original_modified
+        # date_added no debe cambiar nunca.
+        assert updated["date_added"] == original["date_added"]

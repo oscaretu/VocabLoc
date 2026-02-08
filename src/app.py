@@ -98,6 +98,8 @@ class App:
                 status_text=f"Reviewed {result.review_count} times",
                 links=links,
                 is_existing=True,
+                date_added=result.date_added,
+                date_modified=result.date_modified,
             )
         elif result.status == WordStatus.NEW:
             # La palabra se encontró en las APIs pero no está guardada.
