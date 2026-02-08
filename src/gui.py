@@ -149,6 +149,7 @@ class VocabLocWindow:
         on_search_en: Función que se llama al pulsar buscar definición EN. Recibe (word,) y devuelve str.
         on_search_es: Función que se llama al pulsar buscar definición ES. Recibe (word, definition_en) y devuelve str.
         on_open_link: Función que se llama al pulsar un enlace externo. Recibe (name, url).
+        on_autocomplete: Función que se llama al escribir en el campo de búsqueda. Recibe (prefix,) y devuelve list[str].
     """
 
     def __init__(
@@ -159,6 +160,10 @@ class VocabLocWindow:
         on_search_en: Optional[Callable[[str], str]] = None,
         on_search_es: Optional[Callable[[str, str], str]] = None,
         on_open_link: Optional[Callable[[str, str], None]] = None,
+        on_quiz_start: Optional[Callable[[], None]] = None,
+        on_quiz_rate: Optional[Callable[[str, int], None]] = None,
+        on_quiz_force_start: Optional[Callable[[], None]] = None,
+        on_autocomplete: Optional[Callable[[str], list[str]]] = None,
     ) -> None:
         # Guardar los callbacks como atributos para usarlos luego.
         self._on_lookup = on_lookup
@@ -167,6 +172,10 @@ class VocabLocWindow:
         self._on_search_en = on_search_en
         self._on_search_es = on_search_es
         self._on_open_link = on_open_link
+        self._on_quiz_start = on_quiz_start
+        self._on_quiz_rate = on_quiz_rate
+        self._on_quiz_force_start = on_quiz_force_start
+        self._on_autocomplete = on_autocomplete
         # Para detectar cambios en el portapapeles, guardamos el último valor.
         self._last_clipboard: str = ""
         # Control del modo preview (ver definición con formato Markdown).
@@ -175,6 +184,14 @@ class VocabLocWindow:
         # Bandera para ignorar eventos <<Modified>> durante actualizaciones
         # programáticas (ej: display_result rellenando los campos).
         self._updating_display: bool = False
+        # --- Estado del modo quiz ---
+        self._quiz_mode: bool = False
+        self._quiz_answer_shown: bool = False
+        self._quiz_current_word: str = ""
+
+        # --- Estado del autocomplete ---
+        # ID del after() pendiente para debounce (evitar consultas mientras se escribe rápido).
+        self._ac_after_id: Optional[str] = None
 
         # --- Crear la ventana principal ---
         # tk.Tk() crea la ventana raíz de la aplicación.
@@ -211,15 +228,16 @@ class VocabLocWindow:
           Fila 0:  [Campo de texto para escribir la palabra] [Botón Lookup]
           Fila 1:  ────────── línea separadora ──────────
           Fila 2:  palabra (azul)    fonética (gris)    estado (gris)
-          Fila 3:  "Definition:"                        [Preview]
-          Fila 4:  [Área de texto con la definición en inglés]  <- esta crece
-          Fila 5:  "Definición (ES):"
-          Fila 6:  [Área de texto con la definición en español]
+          Fila 3:  "Definición (ES):"
+          Fila 4:  [Área de texto con la definición en español]
+          Fila 5:  "Definition:"                        [Preview]
+          Fila 6:  [Área de texto con la definición en inglés]  <- esta crece
           Fila 7:  "Context:"
           Fila 8:  [Área de texto para frase de contexto]
-          Fila 9:  Linguee   Cambridge   Merriam-Webster  (enlaces)
-          Fila 10: Mensaje de feedback ("Saved!", etc.)
-          Fila 11: [Save]  [Close]
+          Fila 9:  Fechas (Alta / Modificado)
+          Fila 10: Linguee   Cambridge   Merriam-Webster  (enlaces)
+          Fila 11: Mensaje de feedback ("Saved!", etc.)
+          Fila 12: [Save]  [Close]  [Quiz]  ... [Delete]
         """
         # --- Colores del tema oscuro (dark theme) ---
         # Los colores se definen en formato hexadecimal: #RRGGBB
@@ -251,9 +269,9 @@ class VocabLocWindow:
         main.pack(fill=tk.BOTH, expand=True)
         # columnconfigure(0, weight=1): la columna 0 se expande al redimensionar.
         main.columnconfigure(0, weight=1)
-        # rowconfigure(4, weight=1): solo la fila 4 (definición EN) crece al
+        # rowconfigure(6, weight=1): solo la fila 6 (definición EN) crece al
         # hacer la ventana más grande. Las demás filas mantienen su tamaño fijo.
-        main.rowconfigure(4, weight=1)
+        main.rowconfigure(6, weight=1)
 
         # Contador de filas: se incrementa tras colocar cada widget.
         row = 0
@@ -273,6 +291,19 @@ class VocabLocWindow:
         self._entry.grid(row=0, column=0, sticky="ew", ipady=4)
         # bind("<Return>", ...): al pulsar Enter, ejecutar búsqueda.
         self._entry.bind("<Return>", lambda e: self._trigger_lookup())
+        # Si el usuario hace clic en el campo de búsqueda durante el quiz,
+        # salir del modo quiz para que pueda ver los resultados.
+        self._entry.bind("<Button-1>", lambda e: self._exit_quiz_if_active())
+        # --- Bindings para autocompletado ---
+        # <KeyRelease>: cada vez que el usuario suelta una tecla, se evalúa
+        # si hay que mostrar sugerencias de autocompletado.
+        self._entry.bind("<KeyRelease>", self._on_entry_keyrelease)
+        # <Down>: si el dropdown está visible, mover foco al listbox.
+        self._entry.bind("<Down>", self._on_entry_down)
+        # <FocusOut>: al perder el foco, ocultar el dropdown tras un breve
+        # retardo (200ms) para que un clic en el listbox se procese primero.
+        # El callback comprueba si el foco fue al listbox antes de ocultar.
+        self._entry.bind("<FocusOut>", lambda e: self._root.after(200, self._hide_autocomplete_if_unfocused))
         # focus_set(): que el cursor empiece en este campo al abrir la ventana.
         self._entry.focus_set()
 
@@ -308,7 +339,8 @@ class VocabLocWindow:
 
         # --- Fila 2: Palabra + Fonética + Estado ---
         # Un Frame horizontal para colocar tres etiquetas en una misma fila.
-        word_frame = tk.Frame(main, bg=style_bg)
+        self._word_frame = tk.Frame(main, bg=style_bg)
+        word_frame = self._word_frame
         word_frame.grid(row=row, column=0, sticky="ew", pady=(0, 5))
 
         # La palabra buscada (en azul, negrita, alineada a la izquierda).
@@ -332,9 +364,43 @@ class VocabLocWindow:
 
         row += 1
 
-        # --- Fila 3: Cabecera "Definition:" + botón Preview ---
-        def_header = tk.Frame(main, bg=style_bg)
-        def_header.grid(row=row, column=0, sticky="ew", pady=(5, 2))
+        # --- Fila 3: Cabecera "Definición (ES):" ---
+        self._def_es_header_label = tk.Label(
+            main, text="Definición (ES):", font=label_font, fg=style_fg,
+            bg=style_bg, anchor="w",
+        )
+        self._def_es_header_label.grid(row=row, column=0, sticky="ew", pady=(5, 2))
+
+        row += 1
+
+        # --- Fila 4: Definición en español (altura fija: 3 líneas) + botón buscar ---
+        self._def_es_frame = tk.Frame(main, bg=style_bg)
+        def_es_frame = self._def_es_frame
+        def_es_frame.grid(row=row, column=0, sticky="ew")
+        def_es_frame.columnconfigure(0, weight=1)
+
+        # height=3 fija la altura a 3 líneas de texto (no se expande al redimensionar).
+        self._definition_es_text = tk.Text(
+            def_es_frame, height=3, font=label_font, fg=style_fg, bg=entry_bg,
+            insertbackground=style_fg, wrap=tk.WORD, relief=tk.FLAT, padx=5, pady=5,
+        )
+        self._definition_es_text.grid(row=0, column=0, sticky="ew")
+        self._definition_es_text.bind("<<Modified>>", self._on_text_modified)
+
+        # Botón para buscar/rebuscar la definición en español.
+        tk.Button(
+            def_es_frame, text="\U0001f50d", font=small_font,
+            fg=style_fg, bg="#3c3f41", activebackground="#555555",
+            relief=tk.FLAT, padx=4, pady=2, cursor="hand2",
+            command=self._search_definition_es,
+        ).grid(row=0, column=1, sticky="n", padx=(4, 0), pady=(0, 0))
+
+        row += 1
+
+        # --- Fila 5: Cabecera "Definition:" + botón Preview ---
+        self._def_header = tk.Frame(main, bg=style_bg)
+        def_header = self._def_header
+        def_header.grid(row=row, column=0, sticky="ew", pady=(8, 2))
 
         tk.Label(
             def_header, text="Definition:", font=label_font, fg=style_fg,
@@ -353,9 +419,10 @@ class VocabLocWindow:
 
         row += 1
 
-        # --- Fila 4: Definición en inglés (área de texto expandible) + botón buscar ---
+        # --- Fila 6: Definición en inglés (área de texto expandible) + botón buscar ---
         # Un Frame horizontal para colocar el campo de texto y el botón lado a lado.
-        def_en_frame = tk.Frame(main, bg=style_bg)
+        self._def_en_frame = tk.Frame(main, bg=style_bg)
+        def_en_frame = self._def_en_frame
         def_en_frame.grid(row=row, column=0, sticky="nsew")
         def_en_frame.columnconfigure(0, weight=1)  # El texto ocupa todo el ancho.
         def_en_frame.rowconfigure(0, weight=1)      # El texto crece verticalmente.
@@ -383,42 +450,12 @@ class VocabLocWindow:
 
         row += 1
 
-        # --- Fila 5: Cabecera "Definición (ES):" ---
-        tk.Label(
-            main, text="Definición (ES):", font=label_font, fg=style_fg,
-            bg=style_bg, anchor="w",
-        ).grid(row=row, column=0, sticky="ew", pady=(8, 2))
-
-        row += 1
-
-        # --- Fila 6: Definición en español (altura fija: 3 líneas) + botón buscar ---
-        def_es_frame = tk.Frame(main, bg=style_bg)
-        def_es_frame.grid(row=row, column=0, sticky="ew")
-        def_es_frame.columnconfigure(0, weight=1)
-
-        # height=3 fija la altura a 3 líneas de texto (no se expande al redimensionar).
-        self._definition_es_text = tk.Text(
-            def_es_frame, height=3, font=label_font, fg=style_fg, bg=entry_bg,
-            insertbackground=style_fg, wrap=tk.WORD, relief=tk.FLAT, padx=5, pady=5,
-        )
-        self._definition_es_text.grid(row=0, column=0, sticky="ew")
-        self._definition_es_text.bind("<<Modified>>", self._on_text_modified)
-
-        # Botón para buscar/rebuscar la definición en español.
-        tk.Button(
-            def_es_frame, text="\U0001f50d", font=small_font,
-            fg=style_fg, bg="#3c3f41", activebackground="#555555",
-            relief=tk.FLAT, padx=4, pady=2, cursor="hand2",
-            command=self._search_definition_es,
-        ).grid(row=0, column=1, sticky="n", padx=(4, 0), pady=(0, 0))
-
-        row += 1
-
         # --- Fila 7: Cabecera "Context:" ---
-        tk.Label(
+        self._context_header_label = tk.Label(
             main, text="Context:", font=label_font, fg=style_fg,
             bg=style_bg, anchor="w",
-        ).grid(row=row, column=0, sticky="ew", pady=(8, 2))
+        )
+        self._context_header_label.grid(row=row, column=0, sticky="ew", pady=(8, 2))
 
         row += 1
 
@@ -433,7 +470,8 @@ class VocabLocWindow:
         row += 1
 
         # --- Fila 9: Fechas de alta y última modificación (solo lectura) ---
-        dates_frame = tk.Frame(main, bg=style_bg)
+        self._dates_frame = tk.Frame(main, bg=style_bg)
+        dates_frame = self._dates_frame
         dates_frame.grid(row=row, column=0, sticky="ew", pady=(4, 0))
 
         # Label para la fecha de alta (cuándo se guardó por primera vez).
@@ -493,7 +531,19 @@ class VocabLocWindow:
             activeforeground="#e0e0e0",
             relief=tk.FLAT, padx=20, pady=5,
             command=self._root.destroy,
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        # Botón "Quiz": inicia el modo de repaso con repetición espaciada.
+        # Color amarillo (#f0ad4e) para destacar como acción secundaria.
+        # Durante el quiz, cambia a "Exit Quiz" en rojo.
+        self._quiz_button = tk.Button(
+            button_frame, text="Quiz", font=label_font,
+            fg="#1a1a2e", bg="#f0ad4e", activebackground="#eea236",
+            activeforeground="#1a1a2e",
+            relief=tk.FLAT, padx=20, pady=5,
+            command=self._handle_quiz_button,
+        )
+        self._quiz_button.pack(side=tk.LEFT)
 
         # Botón "Delete": separado a la derecha para evitar pulsarlo por error.
         # Solo se activa para palabras que ya están en la BD.
@@ -508,6 +558,170 @@ class VocabLocWindow:
         # pack(side=RIGHT) lo empuja al extremo derecho del frame,
         # separándolo visualmente de Save y Close.
         self._delete_button.pack(side=tk.RIGHT)
+
+        # --- Lista de widgets normales (filas 2-10) ---
+        # Se guardan con sus parámetros de grid para poder ocultarlos/mostrarlos
+        # al entrar/salir del modo quiz.
+        self._normal_widgets: list[tuple[tk.Widget, dict]] = [
+            (self._word_frame, {"row": 2, "column": 0, "sticky": "ew", "pady": (0, 5)}),
+            (self._def_es_header_label, {"row": 3, "column": 0, "sticky": "ew", "pady": (5, 2)}),
+            (self._def_es_frame, {"row": 4, "column": 0, "sticky": "ew"}),
+            (self._def_header, {"row": 5, "column": 0, "sticky": "ew", "pady": (8, 2)}),
+            (self._def_en_frame, {"row": 6, "column": 0, "sticky": "nsew"}),
+            (self._context_header_label, {"row": 7, "column": 0, "sticky": "ew", "pady": (8, 2)}),
+            (self._context_text, {"row": 8, "column": 0, "sticky": "ew"}),
+            (self._dates_frame, {"row": 9, "column": 0, "sticky": "ew", "pady": (4, 0)}),
+            (self._links_frame, {"row": 10, "column": 0, "sticky": "ew", "pady": (8, 3)}),
+        ]
+
+        # --- Quiz overlay frame ---
+        # Se construye pero NO se coloca con grid. Solo se muestra al entrar
+        # en modo quiz. Ocupa el espacio de los widgets normales (filas 2-10).
+        self._quiz_frame = tk.Frame(main, bg=style_bg)
+
+        # Palabra grande en azul (la pregunta del quiz).
+        self._quiz_word_label = tk.Label(
+            self._quiz_frame, text="", font=("Helvetica", 20, "bold"),
+            fg=accent, bg=style_bg,
+        )
+        self._quiz_word_label.pack(pady=(20, 5))
+
+        # Contador de palabras pendientes.
+        self._quiz_due_label = tk.Label(
+            self._quiz_frame, text="", font=small_font, fg="#888888", bg=style_bg,
+        )
+        self._quiz_due_label.pack(pady=(0, 15))
+
+        # Botón "Show Answer" (azul, prominente).
+        self._quiz_show_btn = tk.Button(
+            self._quiz_frame, text="Show Answer", font=label_font,
+            fg="white", bg=accent, activebackground="#3a8eef",
+            relief=tk.FLAT, padx=30, pady=8,
+            command=self._handle_show_answer,
+        )
+        self._quiz_show_btn.pack(pady=(10, 15))
+
+        # Frame de respuesta (oculto hasta que se pulsa "Show Answer").
+        self._quiz_answer_frame = tk.Frame(self._quiz_frame, bg=style_bg)
+
+        # Definición ES en la respuesta (primero, como en el modo normal).
+        tk.Label(
+            self._quiz_answer_frame, text="Definición (ES):", font=small_font,
+            fg="#888888", bg=style_bg, anchor="w",
+        ).pack(fill=tk.X, pady=(0, 2))
+        # tk.Text de solo lectura: permite seleccionar y copiar el texto,
+        # a diferencia de un Label. state=DISABLED impide editar.
+        self._quiz_def_es_text = tk.Text(
+            self._quiz_answer_frame, height=3, font=label_font,
+            fg=style_fg, bg=entry_bg, wrap=tk.WORD, relief=tk.FLAT,
+            padx=5, pady=5,
+        )
+        self._quiz_def_es_text.pack(fill=tk.X, pady=(0, 8))
+        self._quiz_def_es_text.config(state=tk.DISABLED)
+
+        # Definición EN en la respuesta.
+        tk.Label(
+            self._quiz_answer_frame, text="Definition:", font=small_font,
+            fg="#888888", bg=style_bg, anchor="w",
+        ).pack(fill=tk.X, pady=(0, 2))
+        self._quiz_def_text = tk.Text(
+            self._quiz_answer_frame, height=3, font=label_font,
+            fg=style_fg, bg=entry_bg, wrap=tk.WORD, relief=tk.FLAT,
+            padx=5, pady=5,
+        )
+        # fill=BOTH + expand=True: esta caja crece para ocupar el espacio
+        # vertical sobrante, igual que la definición EN en modo normal.
+        self._quiz_def_text.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        self._quiz_def_text.config(state=tk.DISABLED)
+
+        # Contexto en la respuesta (también caja de texto de solo lectura).
+        tk.Label(
+            self._quiz_answer_frame, text="Context:", font=small_font,
+            fg="#888888", bg=style_bg, anchor="w",
+        ).pack(fill=tk.X, pady=(0, 2))
+        self._quiz_context_text = tk.Text(
+            self._quiz_answer_frame, height=2, font=label_font,
+            fg="#cccccc", bg=entry_bg, wrap=tk.WORD, relief=tk.FLAT,
+            padx=5, pady=5,
+        )
+        self._quiz_context_text.pack(fill=tk.X, pady=(0, 12))
+        self._quiz_context_text.config(state=tk.DISABLED)
+
+        # Frame con los 4 botones de calificación SRS.
+        quiz_rating_frame = tk.Frame(self._quiz_answer_frame, bg=style_bg)
+        quiz_rating_frame.pack(pady=(5, 0))
+
+        # Cada botón tiene un color que indica su significado visual.
+        rating_buttons = [
+            ("Again", "#d9534f", "#c9302c", 1),   # Rojo: no la recordaba.
+            ("Hard", "#f0ad4e", "#eea236", 3),     # Amarillo: costó recordarla.
+            ("Good", "#5cb85c", "#4cae4c", 4),     # Verde: la recordaba bien.
+            ("Easy", "#5bc0de", "#46b8da", 5),     # Azul: fue muy fácil.
+        ]
+        for text, bg_color, active_bg, quality in rating_buttons:
+            tk.Button(
+                quiz_rating_frame, text=text, font=label_font,
+                fg="#1a1a2e", bg=bg_color, activebackground=active_bg,
+                activeforeground="#1a1a2e",
+                relief=tk.FLAT, padx=12, pady=5,
+                command=lambda q=quality: self._handle_rate(q),
+            ).pack(side=tk.LEFT, padx=(0, 8))
+
+        # Frame para "No more reviews!" con fecha y botón (oculto por defecto).
+        self._quiz_empty_frame = tk.Frame(self._quiz_frame, bg=style_bg)
+
+        # Mensaje principal: "Repaso completado".
+        self._quiz_empty_label = tk.Label(
+            self._quiz_empty_frame, text="", font=label_font,
+            fg="#66bb6a", bg=style_bg,
+        )
+        self._quiz_empty_label.pack(pady=(30, 5))
+
+        # Fecha del próximo repaso.
+        self._quiz_next_review_label = tk.Label(
+            self._quiz_empty_frame, text="", font=small_font,
+            fg="#888888", bg=style_bg,
+        )
+        self._quiz_next_review_label.pack(pady=(0, 15))
+
+        # Botón "Quiz Again": permite repasar ignorando las fechas.
+        self._quiz_again_btn = tk.Button(
+            self._quiz_empty_frame, text="Quiz Again", font=label_font,
+            fg="#1a1a2e", bg="#f0ad4e", activebackground="#eea236",
+            activeforeground="#1a1a2e",
+            relief=tk.FLAT, padx=20, pady=5,
+            command=self._handle_quiz_force_start,
+        )
+        self._quiz_again_btn.pack(pady=(0, 5))
+
+        # --- Dropdown de autocompletado ---
+        # Toplevel es una ventana secundaria. overrideredirect(True) elimina
+        # la barra de título para que parezca un menú desplegable flotante.
+        # withdraw() la oculta hasta que haya sugerencias que mostrar.
+        self._ac_toplevel = tk.Toplevel(self._root)
+        self._ac_toplevel.overrideredirect(True)
+        self._ac_toplevel.withdraw()
+
+        # Listbox con las sugerencias, estilizado para el tema oscuro.
+        self._ac_listbox = tk.Listbox(
+            self._ac_toplevel, font=label_font, fg=style_fg, bg=entry_bg,
+            selectbackground=accent, selectforeground="white",
+            relief=tk.FLAT, borderwidth=1, highlightthickness=0,
+            activestyle="none",
+        )
+        self._ac_listbox.pack(fill=tk.BOTH, expand=True)
+
+        # Bindings del listbox:
+        # Un solo clic, Enter o doble-clic seleccionan la palabra y disparan búsqueda.
+        # <ButtonRelease-1> (soltar el clic) es más fiable que <Button-1> porque
+        # en el momento del release la selección del listbox ya está actualizada.
+        self._ac_listbox.bind("<ButtonRelease-1>", self._on_ac_listbox_select)
+        self._ac_listbox.bind("<Return>", self._on_ac_listbox_select)
+        self._ac_listbox.bind("<Double-Button-1>", self._on_ac_listbox_select)
+        # Escape cierra el dropdown y devuelve el foco al entry.
+        self._ac_listbox.bind("<Escape>", lambda e: self._ac_close_and_focus_entry())
+        # Up en el primer item: volver al entry.
+        self._ac_listbox.bind("<Up>", self._on_ac_listbox_up)
 
     def _setup_markdown_tags(self) -> None:
         """Configura los tags de formato Markdown en el widget de definición.
@@ -600,11 +814,160 @@ class VocabLocWindow:
         self._definition_text.edit_modified(False)
         self._updating_display = False
 
+    # ====================================================================
+    # MÉTODOS DE AUTOCOMPLETADO
+    # ====================================================================
+
+    def _on_entry_keyrelease(self, event: tk.Event) -> None:
+        """Se ejecuta al soltar una tecla en el campo de búsqueda.
+
+        Implementa un debounce de 150ms: cancela la consulta anterior
+        y programa una nueva. Así no se consulta la BD mientras el
+        usuario sigue escribiendo rápido.
+
+        Args:
+            event: Evento de tkinter con información de la tecla pulsada.
+        """
+        # Ignorar teclas especiales que ya tienen su propio binding.
+        if event.keysym in ("Return", "Escape", "Up", "Down"):
+            return
+
+        # Cancelar el after() pendiente si hay uno (debounce).
+        if self._ac_after_id is not None:
+            self._root.after_cancel(self._ac_after_id)
+            self._ac_after_id = None
+
+        text = self._entry.get().strip()
+        # Solo buscar sugerencias con 2+ caracteres y fuera del modo quiz.
+        if len(text) >= 2 and not self._quiz_mode:
+            self._ac_after_id = self._root.after(150, self._do_autocomplete)
+        else:
+            self._hide_autocomplete()
+
+    def _on_entry_down(self, event: tk.Event) -> None:
+        """Al pulsar Down en el entry, mueve el foco al listbox si está visible.
+
+        Args:
+            event: Evento de tkinter.
+        """
+        # winfo_viewable() devuelve True si la ventana está visible en pantalla.
+        if self._ac_toplevel.winfo_viewable():
+            self._ac_listbox.focus_set()
+            # Seleccionar el primer item del listbox.
+            if self._ac_listbox.size() > 0:
+                self._ac_listbox.selection_clear(0, tk.END)
+                self._ac_listbox.selection_set(0)
+                self._ac_listbox.activate(0)
+
+    def _do_autocomplete(self) -> None:
+        """Consulta el callback de autocompletado y muestra/oculta el dropdown."""
+        self._ac_after_id = None
+        if not self._on_autocomplete:
+            return
+        text = self._entry.get().strip()
+        if len(text) < 2:
+            self._hide_autocomplete()
+            return
+        words = self._on_autocomplete(text)
+        if words:
+            self._show_autocomplete(words)
+        else:
+            self._hide_autocomplete()
+
+    def _show_autocomplete(self, words: list[str]) -> None:
+        """Muestra el dropdown de sugerencias debajo del campo de búsqueda.
+
+        Calcula la posición a partir de las coordenadas del entry y
+        rellena el listbox con las palabras sugeridas.
+
+        Args:
+            words: Lista de palabras sugeridas por la BD.
+        """
+        # Calcular posición: justo debajo del entry, mismo ancho.
+        x = self._entry.winfo_rootx()
+        y = self._entry.winfo_rooty() + self._entry.winfo_height()
+        width = self._entry.winfo_width()
+
+        # Limpiar y rellenar el listbox.
+        self._ac_listbox.delete(0, tk.END)
+        for w in words:
+            self._ac_listbox.insert(tk.END, w)
+
+        # Ajustar la altura del listbox al número de items (máximo 10).
+        num_items = min(len(words), 10)
+        self._ac_listbox.config(height=num_items)
+
+        # Posicionar y mostrar la ventana flotante.
+        self._ac_toplevel.geometry(f"{width}x{num_items * 22}+{x}+{y}")
+        self._ac_toplevel.deiconify()
+        # Elevar sobre otras ventanas para que no quede detrás.
+        self._ac_toplevel.lift()
+
+    def _hide_autocomplete(self) -> None:
+        """Oculta el dropdown de autocompletado."""
+        self._ac_toplevel.withdraw()
+
+    def _hide_autocomplete_if_unfocused(self) -> None:
+        """Oculta el dropdown solo si el foco NO está en el listbox.
+
+        Se usa como callback retardado del <FocusOut> del entry. Así,
+        si el usuario hizo clic en el listbox (que le roba el foco al entry),
+        el dropdown no se cierra prematuramente.
+        """
+        try:
+            focused = self._root.focus_get()
+        except KeyError:
+            # focus_get() puede lanzar KeyError si la ventana se cerró.
+            focused = None
+        if focused is not self._ac_listbox:
+            self._hide_autocomplete()
+
+    def _select_autocomplete(self, word: str) -> None:
+        """Selecciona una palabra del dropdown: la pone en el entry y busca.
+
+        Args:
+            word: La palabra seleccionada por el usuario.
+        """
+        self._entry.delete(0, tk.END)
+        self._entry.insert(0, word)
+        self._hide_autocomplete()
+        self._entry.focus_set()
+        self._trigger_lookup()
+
+    def _on_ac_listbox_select(self, event: tk.Event) -> None:
+        """Se ejecuta al pulsar Enter o doble-clic en el listbox.
+
+        Args:
+            event: Evento de tkinter.
+        """
+        selection = self._ac_listbox.curselection()
+        if selection:
+            word = self._ac_listbox.get(selection[0])
+            self._select_autocomplete(word)
+
+    def _on_ac_listbox_up(self, event: tk.Event) -> None:
+        """Al pulsar Up en el primer item del listbox, vuelve al entry.
+
+        Args:
+            event: Evento de tkinter.
+        """
+        selection = self._ac_listbox.curselection()
+        # Si estamos en el primer item (índice 0), volver al entry.
+        if selection and selection[0] == 0:
+            self._ac_close_and_focus_entry()
+
+    def _ac_close_and_focus_entry(self) -> None:
+        """Cierra el dropdown y devuelve el foco al campo de búsqueda."""
+        self._hide_autocomplete()
+        self._entry.focus_set()
+
     def _trigger_lookup(self) -> None:
         """Lee la palabra del campo de entrada y dispara la búsqueda.
 
         Se ejecuta cuando el usuario pulsa Enter o el botón "Lookup".
         """
+        # Ocultar el dropdown de autocompletado al iniciar la búsqueda.
+        self._hide_autocomplete()
         word = self._entry.get().strip()
         if word and self._on_lookup:
             # Mostrar "Searching..." mientras se busca.
@@ -625,6 +988,12 @@ class VocabLocWindow:
         Esto permite copiar una palabra en cualquier programa y que VocabLoc
         la busque sin tener que escribirla manualmente.
         """
+        # Si estamos en modo quiz, saltar la monitorización del portapapeles
+        # para no interrumpir el flujo de repaso.
+        if self._quiz_mode:
+            self._root.after(_CLIPBOARD_POLL_MS, self._poll_clipboard)
+            return
+
         # Si el checkbox "Pause clipboard" está marcado, no monitorizamos.
         # .get() devuelve el valor actual del BooleanVar (True o False).
         if not self._clipboard_paused.get():
@@ -669,6 +1038,155 @@ class VocabLocWindow:
             return dt.strftime("%d/%m/%Y %H:%M")
         except (ValueError, TypeError):
             return ""
+
+    def _handle_quiz_button(self) -> None:
+        """Maneja el clic en el botón Quiz / Exit Quiz.
+
+        Si no estamos en modo quiz, inicia el quiz llamando al callback.
+        Si estamos en modo quiz, sale del modo quiz.
+        """
+        if self._quiz_mode:
+            self._exit_quiz_mode()
+        elif self._on_quiz_start:
+            self._on_quiz_start()
+
+    def enter_quiz_mode(
+        self,
+        word: str,
+        definition: str,
+        definition_es: str,
+        context: str,
+        due_count: int,
+    ) -> None:
+        """Entra en modo quiz mostrando una tarjeta de repaso.
+
+        Oculta los widgets normales (definición, contexto, etc.) y muestra
+        el overlay del quiz con la palabra como pregunta.
+
+        Args:
+            word: La palabra a repasar.
+            definition: Definición en inglés (oculta hasta Show Answer).
+            definition_es: Definición en español (oculta hasta Show Answer).
+            context: Frase de contexto (oculta hasta Show Answer).
+            due_count: Número total de palabras pendientes.
+        """
+        self._quiz_mode = True
+        self._quiz_answer_shown = False
+        self._quiz_current_word = word
+
+        # Ocultar los widgets normales con grid_remove() (conserva config de grid).
+        for widget, _grid_opts in self._normal_widgets:
+            widget.grid_remove()
+
+        # Configurar la tarjeta del quiz.
+        self._quiz_word_label.config(text=word)
+        self._quiz_due_label.config(text=f"{due_count} words due for review")
+
+        # Rellenar las cajas de texto de solo lectura: habilitar → escribir → deshabilitar.
+        for widget, content in [
+            (self._quiz_def_es_text, definition_es),
+            (self._quiz_def_text, definition),
+            (self._quiz_context_text, context or "(no context)"),
+        ]:
+            widget.config(state=tk.NORMAL)
+            widget.delete("1.0", tk.END)
+            widget.insert("1.0", content)
+            widget.config(state=tk.DISABLED)
+
+        # Mostrar el botón "Show Answer" y ocultar la respuesta.
+        self._quiz_show_btn.pack(pady=(10, 15))
+        self._quiz_answer_frame.pack_forget()
+        self._quiz_empty_frame.pack_forget()
+
+        # Colocar el quiz frame en el espacio de los widgets normales.
+        self._quiz_frame.grid(row=2, column=0, sticky="nsew", rowspan=9)
+
+        # Cambiar el botón Quiz a "Exit Quiz" (rojo).
+        self._quiz_button.config(
+            text="Exit Quiz", bg="#d9534f", activebackground="#c9302c",
+        )
+
+        # Desactivar Save y Delete durante el quiz.
+        self._save_button.config(state=tk.DISABLED, bg="#555555", fg="#888888")
+        self._delete_button.config(state=tk.DISABLED, bg="#555555", fg="#888888")
+
+    def _handle_show_answer(self) -> None:
+        """Muestra la respuesta del quiz (definiciones + botones de rating)."""
+        self._quiz_answer_shown = True
+        # Ocultar "Show Answer" y mostrar el frame de respuesta.
+        self._quiz_show_btn.pack_forget()
+        self._quiz_answer_frame.pack(fill=tk.BOTH, expand=True, padx=10)
+
+    def _handle_rate(self, quality: int) -> None:
+        """Maneja la calificación de una tarjeta de quiz.
+
+        Args:
+            quality: Calificación del usuario (1=Again, 3=Hard, 4=Good, 5=Easy).
+        """
+        if self._on_quiz_rate and self._quiz_current_word:
+            self._on_quiz_rate(self._quiz_current_word, quality)
+
+    def _handle_quiz_force_start(self) -> None:
+        """Maneja el clic en 'Quiz Again': repasa ignorando las fechas."""
+        if self._on_quiz_force_start:
+            self._on_quiz_force_start()
+
+    def _exit_quiz_if_active(self) -> None:
+        """Sale del modo quiz si está activo. Se llama al hacer clic en el campo de búsqueda."""
+        if self._quiz_mode:
+            self._exit_quiz_mode()
+
+    def show_quiz_empty(self, next_review_date: str = "") -> None:
+        """Muestra un mensaje indicando que no hay más tarjetas pendientes.
+
+        Args:
+            next_review_date: Fecha ISO del próximo repaso programado.
+                Si está vacía, no se muestra la fecha.
+        """
+        self._quiz_answer_frame.pack_forget()
+        self._quiz_show_btn.pack_forget()
+        self._quiz_word_label.config(text="")
+        self._quiz_due_label.config(text="")
+        self._quiz_empty_label.config(text="No more reviews!\nAll caught up \u2714")
+
+        # Mostrar la fecha del próximo repaso si la hay.
+        if next_review_date:
+            date_fmt = self._format_date_es(next_review_date)
+            self._quiz_next_review_label.config(
+                text=f"Pr\u00f3ximo repaso: {date_fmt}"
+            )
+        else:
+            self._quiz_next_review_label.config(text="")
+
+        self._quiz_empty_frame.pack(pady=(10, 0))
+
+    def _exit_quiz_mode(self) -> None:
+        """Sale del modo quiz y restaura la interfaz normal."""
+        self._quiz_mode = False
+        self._quiz_answer_shown = False
+        self._quiz_current_word = ""
+
+        # Resetear todos los hijos del quiz frame para que no queden
+        # restos visibles al reentrar en modo quiz.
+        self._quiz_show_btn.pack_forget()
+        self._quiz_answer_frame.pack_forget()
+        self._quiz_empty_frame.pack_forget()
+        self._quiz_word_label.config(text="")
+        self._quiz_due_label.config(text="")
+        self._quiz_empty_label.config(text="")
+        self._quiz_next_review_label.config(text="")
+
+        # Ocultar el quiz frame.
+        self._quiz_frame.grid_remove()
+
+        # Restaurar los widgets normales con sus parámetros de grid originales.
+        for widget, grid_opts in self._normal_widgets:
+            widget.grid(**grid_opts)
+
+        # Restaurar el botón Quiz a su estado normal (amarillo).
+        self._quiz_button.config(
+            text="Quiz", bg="#f0ad4e", activebackground="#eea236",
+        )
 
     def display_result(
         self,

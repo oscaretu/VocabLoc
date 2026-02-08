@@ -68,7 +68,8 @@ def export_csv(words: list[dict], output_path: Path) -> None:
 
     # Columnas que se incluirán en el CSV (en este orden).
     fieldnames = ["word", "definition", "definition_es", "context_sentence",
-                  "source_url", "date_added", "date_modified", "review_count"]
+                  "source_url", "date_added", "date_modified", "review_count",
+                  "ease_factor", "srs_interval", "srs_repetitions", "next_review"]
     # newline="" evita líneas en blanco extra en Windows.
     with open(output_path, "w", encoding="utf-8", newline="") as f:
         # DictWriter escribe diccionarios como filas CSV.
