@@ -149,6 +149,7 @@ class VocabLocWindow:
         on_search_en: Función que se llama al pulsar buscar definición EN. Recibe (word,) y devuelve str.
         on_search_es: Función que se llama al pulsar buscar definición ES. Recibe (word, definition_en) y devuelve str.
         on_open_link: Función que se llama al pulsar un enlace externo. Recibe (name, url).
+        on_autocomplete: Función que se llama al escribir en el campo de búsqueda. Recibe (prefix,) y devuelve list[str].
     """
 
     def __init__(
@@ -162,6 +163,7 @@ class VocabLocWindow:
         on_quiz_start: Optional[Callable[[], None]] = None,
         on_quiz_rate: Optional[Callable[[str, int], None]] = None,
         on_quiz_force_start: Optional[Callable[[], None]] = None,
+        on_autocomplete: Optional[Callable[[str], list[str]]] = None,
     ) -> None:
         # Guardar los callbacks como atributos para usarlos luego.
         self._on_lookup = on_lookup
@@ -173,6 +175,7 @@ class VocabLocWindow:
         self._on_quiz_start = on_quiz_start
         self._on_quiz_rate = on_quiz_rate
         self._on_quiz_force_start = on_quiz_force_start
+        self._on_autocomplete = on_autocomplete
         # Para detectar cambios en el portapapeles, guardamos el último valor.
         self._last_clipboard: str = ""
         # Control del modo preview (ver definición con formato Markdown).
@@ -185,6 +188,10 @@ class VocabLocWindow:
         self._quiz_mode: bool = False
         self._quiz_answer_shown: bool = False
         self._quiz_current_word: str = ""
+
+        # --- Estado del autocomplete ---
+        # ID del after() pendiente para debounce (evitar consultas mientras se escribe rápido).
+        self._ac_after_id: Optional[str] = None
 
         # --- Crear la ventana principal ---
         # tk.Tk() crea la ventana raíz de la aplicación.
@@ -287,6 +294,16 @@ class VocabLocWindow:
         # Si el usuario hace clic en el campo de búsqueda durante el quiz,
         # salir del modo quiz para que pueda ver los resultados.
         self._entry.bind("<Button-1>", lambda e: self._exit_quiz_if_active())
+        # --- Bindings para autocompletado ---
+        # <KeyRelease>: cada vez que el usuario suelta una tecla, se evalúa
+        # si hay que mostrar sugerencias de autocompletado.
+        self._entry.bind("<KeyRelease>", self._on_entry_keyrelease)
+        # <Down>: si el dropdown está visible, mover foco al listbox.
+        self._entry.bind("<Down>", self._on_entry_down)
+        # <FocusOut>: al perder el foco, ocultar el dropdown tras un breve
+        # retardo (200ms) para que un clic en el listbox se procese primero.
+        # El callback comprueba si el foco fue al listbox antes de ocultar.
+        self._entry.bind("<FocusOut>", lambda e: self._root.after(200, self._hide_autocomplete_if_unfocused))
         # focus_set(): que el cursor empiece en este campo al abrir la ventana.
         self._entry.focus_set()
 
@@ -677,6 +694,35 @@ class VocabLocWindow:
         )
         self._quiz_again_btn.pack(pady=(0, 5))
 
+        # --- Dropdown de autocompletado ---
+        # Toplevel es una ventana secundaria. overrideredirect(True) elimina
+        # la barra de título para que parezca un menú desplegable flotante.
+        # withdraw() la oculta hasta que haya sugerencias que mostrar.
+        self._ac_toplevel = tk.Toplevel(self._root)
+        self._ac_toplevel.overrideredirect(True)
+        self._ac_toplevel.withdraw()
+
+        # Listbox con las sugerencias, estilizado para el tema oscuro.
+        self._ac_listbox = tk.Listbox(
+            self._ac_toplevel, font=label_font, fg=style_fg, bg=entry_bg,
+            selectbackground=accent, selectforeground="white",
+            relief=tk.FLAT, borderwidth=1, highlightthickness=0,
+            activestyle="none",
+        )
+        self._ac_listbox.pack(fill=tk.BOTH, expand=True)
+
+        # Bindings del listbox:
+        # Un solo clic, Enter o doble-clic seleccionan la palabra y disparan búsqueda.
+        # <ButtonRelease-1> (soltar el clic) es más fiable que <Button-1> porque
+        # en el momento del release la selección del listbox ya está actualizada.
+        self._ac_listbox.bind("<ButtonRelease-1>", self._on_ac_listbox_select)
+        self._ac_listbox.bind("<Return>", self._on_ac_listbox_select)
+        self._ac_listbox.bind("<Double-Button-1>", self._on_ac_listbox_select)
+        # Escape cierra el dropdown y devuelve el foco al entry.
+        self._ac_listbox.bind("<Escape>", lambda e: self._ac_close_and_focus_entry())
+        # Up en el primer item: volver al entry.
+        self._ac_listbox.bind("<Up>", self._on_ac_listbox_up)
+
     def _setup_markdown_tags(self) -> None:
         """Configura los tags de formato Markdown en el widget de definición.
 
@@ -768,11 +814,160 @@ class VocabLocWindow:
         self._definition_text.edit_modified(False)
         self._updating_display = False
 
+    # ====================================================================
+    # MÉTODOS DE AUTOCOMPLETADO
+    # ====================================================================
+
+    def _on_entry_keyrelease(self, event: tk.Event) -> None:
+        """Se ejecuta al soltar una tecla en el campo de búsqueda.
+
+        Implementa un debounce de 150ms: cancela la consulta anterior
+        y programa una nueva. Así no se consulta la BD mientras el
+        usuario sigue escribiendo rápido.
+
+        Args:
+            event: Evento de tkinter con información de la tecla pulsada.
+        """
+        # Ignorar teclas especiales que ya tienen su propio binding.
+        if event.keysym in ("Return", "Escape", "Up", "Down"):
+            return
+
+        # Cancelar el after() pendiente si hay uno (debounce).
+        if self._ac_after_id is not None:
+            self._root.after_cancel(self._ac_after_id)
+            self._ac_after_id = None
+
+        text = self._entry.get().strip()
+        # Solo buscar sugerencias con 2+ caracteres y fuera del modo quiz.
+        if len(text) >= 2 and not self._quiz_mode:
+            self._ac_after_id = self._root.after(150, self._do_autocomplete)
+        else:
+            self._hide_autocomplete()
+
+    def _on_entry_down(self, event: tk.Event) -> None:
+        """Al pulsar Down en el entry, mueve el foco al listbox si está visible.
+
+        Args:
+            event: Evento de tkinter.
+        """
+        # winfo_viewable() devuelve True si la ventana está visible en pantalla.
+        if self._ac_toplevel.winfo_viewable():
+            self._ac_listbox.focus_set()
+            # Seleccionar el primer item del listbox.
+            if self._ac_listbox.size() > 0:
+                self._ac_listbox.selection_clear(0, tk.END)
+                self._ac_listbox.selection_set(0)
+                self._ac_listbox.activate(0)
+
+    def _do_autocomplete(self) -> None:
+        """Consulta el callback de autocompletado y muestra/oculta el dropdown."""
+        self._ac_after_id = None
+        if not self._on_autocomplete:
+            return
+        text = self._entry.get().strip()
+        if len(text) < 2:
+            self._hide_autocomplete()
+            return
+        words = self._on_autocomplete(text)
+        if words:
+            self._show_autocomplete(words)
+        else:
+            self._hide_autocomplete()
+
+    def _show_autocomplete(self, words: list[str]) -> None:
+        """Muestra el dropdown de sugerencias debajo del campo de búsqueda.
+
+        Calcula la posición a partir de las coordenadas del entry y
+        rellena el listbox con las palabras sugeridas.
+
+        Args:
+            words: Lista de palabras sugeridas por la BD.
+        """
+        # Calcular posición: justo debajo del entry, mismo ancho.
+        x = self._entry.winfo_rootx()
+        y = self._entry.winfo_rooty() + self._entry.winfo_height()
+        width = self._entry.winfo_width()
+
+        # Limpiar y rellenar el listbox.
+        self._ac_listbox.delete(0, tk.END)
+        for w in words:
+            self._ac_listbox.insert(tk.END, w)
+
+        # Ajustar la altura del listbox al número de items (máximo 10).
+        num_items = min(len(words), 10)
+        self._ac_listbox.config(height=num_items)
+
+        # Posicionar y mostrar la ventana flotante.
+        self._ac_toplevel.geometry(f"{width}x{num_items * 22}+{x}+{y}")
+        self._ac_toplevel.deiconify()
+        # Elevar sobre otras ventanas para que no quede detrás.
+        self._ac_toplevel.lift()
+
+    def _hide_autocomplete(self) -> None:
+        """Oculta el dropdown de autocompletado."""
+        self._ac_toplevel.withdraw()
+
+    def _hide_autocomplete_if_unfocused(self) -> None:
+        """Oculta el dropdown solo si el foco NO está en el listbox.
+
+        Se usa como callback retardado del <FocusOut> del entry. Así,
+        si el usuario hizo clic en el listbox (que le roba el foco al entry),
+        el dropdown no se cierra prematuramente.
+        """
+        try:
+            focused = self._root.focus_get()
+        except KeyError:
+            # focus_get() puede lanzar KeyError si la ventana se cerró.
+            focused = None
+        if focused is not self._ac_listbox:
+            self._hide_autocomplete()
+
+    def _select_autocomplete(self, word: str) -> None:
+        """Selecciona una palabra del dropdown: la pone en el entry y busca.
+
+        Args:
+            word: La palabra seleccionada por el usuario.
+        """
+        self._entry.delete(0, tk.END)
+        self._entry.insert(0, word)
+        self._hide_autocomplete()
+        self._entry.focus_set()
+        self._trigger_lookup()
+
+    def _on_ac_listbox_select(self, event: tk.Event) -> None:
+        """Se ejecuta al pulsar Enter o doble-clic en el listbox.
+
+        Args:
+            event: Evento de tkinter.
+        """
+        selection = self._ac_listbox.curselection()
+        if selection:
+            word = self._ac_listbox.get(selection[0])
+            self._select_autocomplete(word)
+
+    def _on_ac_listbox_up(self, event: tk.Event) -> None:
+        """Al pulsar Up en el primer item del listbox, vuelve al entry.
+
+        Args:
+            event: Evento de tkinter.
+        """
+        selection = self._ac_listbox.curselection()
+        # Si estamos en el primer item (índice 0), volver al entry.
+        if selection and selection[0] == 0:
+            self._ac_close_and_focus_entry()
+
+    def _ac_close_and_focus_entry(self) -> None:
+        """Cierra el dropdown y devuelve el foco al campo de búsqueda."""
+        self._hide_autocomplete()
+        self._entry.focus_set()
+
     def _trigger_lookup(self) -> None:
         """Lee la palabra del campo de entrada y dispara la búsqueda.
 
         Se ejecuta cuando el usuario pulsa Enter o el botón "Lookup".
         """
+        # Ocultar el dropdown de autocompletado al iniciar la búsqueda.
+        self._hide_autocomplete()
         word = self._entry.get().strip()
         if word and self._on_lookup:
             # Mostrar "Searching..." mientras se busca.

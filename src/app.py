@@ -64,6 +64,7 @@ class App:
             on_quiz_start=self._handle_quiz_start,        # Se llama al pulsar Quiz.
             on_quiz_rate=self._handle_quiz_rate,          # Se llama al calificar una tarjeta.
             on_quiz_force_start=self._handle_quiz_force,  # Se llama al pulsar Quiz Again.
+            on_autocomplete=self._handle_autocomplete,    # Se llama al escribir (autocompletado).
         )
         # run() inicia el mainloop de tkinter (bucle infinito que escucha eventos).
         self._window.run()
@@ -223,6 +224,20 @@ class App:
         """
         # webbrowser.open() abre la URL en el navegador predeterminado del sistema.
         webbrowser.open(url)
+
+    def _handle_autocomplete(self, prefix: str) -> list[str]:
+        """Callback de autocompletado: busca palabras guardadas por prefijo.
+
+        Accede directamente a la BD (sin pasar por el controller) porque es
+        una consulta trivial de UI que no necesita lógica de negocio.
+
+        Args:
+            prefix: Texto escrito por el usuario hasta el momento.
+
+        Returns:
+            Lista de palabras que empiezan por el prefijo.
+        """
+        return self._db.search_words_by_prefix(prefix)
 
     def _handle_quiz_start(self) -> None:
         """Callback del botón Quiz: carga la primera tarjeta o muestra 'vacío'.

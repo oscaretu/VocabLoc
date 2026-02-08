@@ -485,6 +485,35 @@ class DatabaseManager:
         cursor = conn.execute("SELECT COUNT(*) FROM vocabulary")
         return cursor.fetchone()[0]
 
+    def search_words_by_prefix(self, prefix: str, limit: int = 10) -> list[str]:
+        """Busca palabras que empiecen por un prefijo dado.
+
+        Se usa para el autocompletado: mientras el usuario escribe en el
+        campo de búsqueda, se muestran sugerencias de palabras ya guardadas
+        que coincidan con lo escrito hasta el momento.
+
+        Args:
+            prefix: Texto con el que deben empezar las palabras (ej: "hel").
+            limit: Número máximo de resultados a devolver (por defecto 10).
+
+        Returns:
+            Lista de palabras (strings) que empiezan por el prefijo,
+            ordenadas alfabéticamente. Lista vacía si no hay coincidencias.
+        """
+        conn = self._get_connection()
+        # Normalizar: convertir a minúsculas y quitar espacios.
+        normalized = prefix.lower().strip()
+        if not normalized:
+            return []
+        # LIKE con patrón 'prefijo%' busca palabras que empiecen por el prefijo.
+        # El '%' es un comodín que coincide con cualquier secuencia de caracteres.
+        sql = "SELECT word FROM vocabulary WHERE word LIKE ? ORDER BY word LIMIT ?"
+        params = (f"{normalized}%", limit)
+        logger.debug("SQL: %s | params: %s", sql, params)
+        cursor = conn.execute(sql, params)
+        # Extraer solo la columna 'word' de cada fila y devolver como lista.
+        return [row["word"] for row in cursor.fetchall()]
+
     def close(self) -> None:
         """Cierra la conexión a la base de datos.
 

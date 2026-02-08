@@ -262,3 +262,34 @@ class TestGetDueCount:
         future = (datetime.now() + timedelta(days=10)).isoformat()
         db.update_srs_data("soon", 2.5, 6, 2, future)
         assert db.get_due_count() == 0
+
+
+class TestSearchWordsByPrefix:
+    """Verifica la búsqueda de palabras por prefijo (autocompletado)."""
+
+    def test_search_words_by_prefix_empty_db(self, db: DatabaseManager) -> None:
+        """BD vacía debe devolver lista vacía."""
+        assert db.search_words_by_prefix("hel") == []
+
+    def test_search_words_by_prefix_matches(self, db: DatabaseManager) -> None:
+        """Buscar 'hel' con 'hello' y 'help' guardadas devuelve ambas."""
+        db.add_word("hello", "A greeting")
+        db.add_word("help", "To assist")
+        db.add_word("world", "The earth")
+        result = db.search_words_by_prefix("hel")
+        assert result == ["hello", "help"]
+
+    def test_search_words_by_prefix_no_match(self, db: DatabaseManager) -> None:
+        """Buscar un prefijo sin coincidencias devuelve lista vacía."""
+        db.add_word("hello", "A greeting")
+        assert db.search_words_by_prefix("xyz") == []
+
+    def test_search_words_by_prefix_limit(self, db: DatabaseManager) -> None:
+        """El parámetro limit restringe el número de resultados."""
+        # Insertar 5 palabras que empiezan por "t".
+        for w in ["table", "take", "talk", "tape", "task"]:
+            db.add_word(w, f"Definition of {w}")
+        result = db.search_words_by_prefix("ta", limit=3)
+        assert len(result) == 3
+        # Verificar que están ordenadas alfabéticamente.
+        assert result == sorted(result)

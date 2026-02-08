@@ -69,6 +69,7 @@ Tabla `vocabulary`:
 
 ### Busqueda de palabras
 - Busqueda manual escribiendo en el campo de texto o pulsando Enter.
+- Buscador predictivo (autocomplete): al escribir 2+ caracteres, aparece un dropdown con palabras guardadas que coinciden con el prefijo. Seleccion con clic, Enter o teclas de flecha.
 - Monitoreo automatico del portapapeles (con checkbox para pausarlo).
 - Busqueda en BD local primero, luego APIs externas.
 
